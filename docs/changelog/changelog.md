@@ -4,6 +4,11 @@
 
 ### Features
 
+- **Custom request configuration via `Glue.config.configureRequest(hook)`.**
+  `Glue.config` is now public and accepts sync or async request configurers
+  (via `Glue.config.configureRequest(hook)` or the `config.configureRequest`
+  constructor option) that can adjust `url`, `method`, `headers`, `body`,
+  `credentials`, and `timeoutSeconds` before `fetch`.
 - **File uploads on child submissions.** Multipart requests now carry `File` and
   `FileList` values from `@Glue.child` forms, models, and formsets (prefixed as
   `child_submissions.<path>.`) end-to-end from the client to
@@ -20,6 +25,10 @@
 
 ### Fixed
 
+- **Clean request headers and abort handling in `GlueHttp`.** Requests omit
+  `X-CSRFToken` when the CSRF cookie is absent (instead of sending `"null"`),
+  strip `null`/`undefined` headers, forward pre-aborted signal reasons, and
+  start request timeouts after request configurers settle.
 - **Write-only and validated form field errors always sync.**
   `FormGlue._populate_field_errors()` now marks every field in `form.fields` as
   derived so validation errors on write-only or untouched fields always reach
