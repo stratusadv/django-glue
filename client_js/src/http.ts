@@ -1,4 +1,5 @@
 import type GlueConfig from "./config"
+import type {GlueRequestContext} from "./config"
 import {GlueHttpError} from "./errors"
 import {serializeValue, shouldJsonSerializePostData} from "./utils"
 import type {
@@ -18,6 +19,7 @@ interface GlueRequestOptions {
     payload?: unknown
     body?: unknown
     csrfProtected?: boolean
+    credentials?: RequestCredentials
     timeoutSeconds?: number
     signal?: AbortSignal | null
 }
@@ -78,11 +80,22 @@ class GlueHttp {
     }
 
     async sendRequest<TData = unknown>(url: string, requestOptions: GlueRequestOptions = {}): Promise<GlueHttpResponse<TData>> {
-        const timeoutSeconds = requestOptions.timeoutSeconds ?? this._config.requestTimeoutSeconds
         const controller = new AbortController()
-        const timeoutId = setTimeout(() => controller.abort(), timeoutSeconds * 1000)
-        requestOptions.signal?.addEventListener('abort', () => controller.abort(), {once: true})
-        const headers: Record<string, string | null> = {...(requestOptions.headers || {})}
+        if (requestOptions.signal?.aborted) {
+            controller.abort(requestOptions.signal.reason)
+        } else {
+            requestOptions.signal?.addEventListener(
+                'abort',
+                () => controller.abort(requestOptions.signal?.reason),
+                {once: true},
+            )
+        }
+        const headers: Record<string, string> = {}
+        for (const [key, value] of Object.entries(requestOptions.headers || {})) {
+            if (value !== null && value !== undefined) {
+                headers[key] = value
+            }
+        }
         const method = requestOptions.method || 'GET'
         let contentType = requestOptions.contentType
         let payload = requestOptions.payload ?? requestOptions.body
@@ -105,17 +118,53 @@ class GlueHttp {
         }
 
         if (csrfProtected !== false) {
-            headers['X-CSRFToken'] = this.getCookie(this._config.csrfCookieName)
+            const csrfToken = this.getCookie(this._config.csrfCookieName)
+            if (csrfToken !== null) {
+                headers['X-CSRFToken'] = csrfToken
+            }
         }
 
+        const request: GlueRequestContext = {
+            url,
+            method,
+            headers,
+            body: payload as BodyInit | null | undefined,
+            timeoutSeconds: requestOptions.timeoutSeconds ?? this._config.requestTimeoutSeconds,
+            signal: controller.signal,
+        }
+        if (requestOptions.credentials !== undefined) {
+            request.credentials = requestOptions.credentials
+        }
+
+        const configured = this._config.applyRequestConfigurers(request)
+        if (configured) {
+            await configured
+        }
+        if (controller.signal.aborted) {
+            throw controller.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+        }
+
+        const requestHeaders: Record<string, string> = {}
+        for (const [key, value] of Object.entries(request.headers || {})) {
+            if (value !== null && value !== undefined) {
+                requestHeaders[key] = value
+            }
+        }
+
+        const fetchInit: RequestInit = {
+            method: request.method,
+            body: request.body,
+            headers: requestHeaders,
+            signal: controller.signal,
+        }
+        if (request.credentials !== undefined) {
+            fetchInit.credentials = request.credentials
+        }
+
+        const timeoutId = setTimeout(() => controller.abort(), request.timeoutSeconds * 1000)
+
         try {
-            const response = await fetch(url, {
-                method,
-                body: payload as BodyInit | null | undefined,
-                // fetch sends a header whose value is null as the text "null".
-                headers: headers as Record<string, string>,
-                signal: controller.signal,
-            })
+            const response = await fetch(request.url, fetchInit)
 
             if (!response.ok) {
                 throw await this._buildRequestError(response)

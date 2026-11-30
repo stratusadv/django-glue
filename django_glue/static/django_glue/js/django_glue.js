@@ -53,6 +53,32 @@
       this.glueViewMediaType = config.glueViewMediaType || "application/vnd.django-glue.view+json";
       this.requestTimeoutSeconds = config.requestTimeoutSeconds || 30;
       this.csrfCookieName = config.csrfCookieName || "csrftoken";
+      this._requestConfigurers = new Set;
+      if (config.configureRequest) {
+        const hooks = Array.isArray(config.configureRequest) ? config.configureRequest : [config.configureRequest];
+        hooks.forEach((hook) => this.configureRequest(hook));
+      }
+    }
+    configureRequest(hook) {
+      if (typeof hook !== "function") {
+        throw new TypeError("Glue request configurer must be a function.");
+      }
+      this._requestConfigurers.add(hook);
+      return () => this._requestConfigurers.delete(hook);
+    }
+    applyRequestConfigurers(request) {
+      const hooks = [...this._requestConfigurers];
+      for (let index = 0;index < hooks.length; index++) {
+        const result = hooks[index](request);
+        if (result && typeof result.then === "function") {
+          return (async () => {
+            await result;
+            for (let next = index + 1;next < hooks.length; next++) {
+              await hooks[next](request);
+            }
+          })();
+        }
+      }
     }
   }
   var config_default = GlueConfig;
@@ -174,11 +200,18 @@
       return null;
     }
     async sendRequest(url, requestOptions = {}) {
-      const timeoutSeconds = requestOptions.timeoutSeconds ?? this._config.requestTimeoutSeconds;
       const controller = new AbortController;
-      const timeoutId = setTimeout(() => controller.abort(), timeoutSeconds * 1000);
-      requestOptions.signal?.addEventListener("abort", () => controller.abort(), { once: true });
-      const headers = { ...requestOptions.headers || {} };
+      if (requestOptions.signal?.aborted) {
+        controller.abort(requestOptions.signal.reason);
+      } else {
+        requestOptions.signal?.addEventListener("abort", () => controller.abort(requestOptions.signal?.reason), { once: true });
+      }
+      const headers = {};
+      for (const [key, value] of Object.entries(requestOptions.headers || {})) {
+        if (value !== null && value !== undefined) {
+          headers[key] = value;
+        }
+      }
       const method = requestOptions.method || "GET";
       let contentType = requestOptions.contentType;
       let payload = requestOptions.payload ?? requestOptions.body;
@@ -195,15 +228,47 @@
         payload = shouldJsonSerializePostData(payload) ? JSON.stringify(payload) : payload;
       }
       if (csrfProtected !== false) {
-        headers["X-CSRFToken"] = this.getCookie(this._config.csrfCookieName);
+        const csrfToken = this.getCookie(this._config.csrfCookieName);
+        if (csrfToken !== null) {
+          headers["X-CSRFToken"] = csrfToken;
+        }
       }
+      const request = {
+        url,
+        method,
+        headers,
+        body: payload,
+        timeoutSeconds: requestOptions.timeoutSeconds ?? this._config.requestTimeoutSeconds,
+        signal: controller.signal
+      };
+      if (requestOptions.credentials !== undefined) {
+        request.credentials = requestOptions.credentials;
+      }
+      const configured = this._config.applyRequestConfigurers(request);
+      if (configured) {
+        await configured;
+      }
+      if (controller.signal.aborted) {
+        throw controller.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+      }
+      const requestHeaders = {};
+      for (const [key, value] of Object.entries(request.headers || {})) {
+        if (value !== null && value !== undefined) {
+          requestHeaders[key] = value;
+        }
+      }
+      const fetchInit = {
+        method: request.method,
+        body: request.body,
+        headers: requestHeaders,
+        signal: controller.signal
+      };
+      if (request.credentials !== undefined) {
+        fetchInit.credentials = request.credentials;
+      }
+      const timeoutId = setTimeout(() => controller.abort(), request.timeoutSeconds * 1000);
       try {
-        const response = await fetch(url, {
-          method,
-          body: payload,
-          headers,
-          signal: controller.signal
-        });
+        const response = await fetch(request.url, fetchInit);
         if (!response.ok) {
           throw await this._buildRequestError(response);
         }
@@ -6130,16 +6195,16 @@ ${expression ? 'Expression: "' + expression + `"
 
   // client_js/src/client.ts
   class GlueClient {
-    constructor(context) {
+    constructor(context = {}) {
       this._onMessage = null;
       this._onError = null;
       this._directNamespaces = new Set;
       this._publicAddresses = new Map;
-      this._config = new config_default({
+      this.config = new config_default({
         ...context.config || {},
         urls: context.urls || {}
       });
-      this.http = new http_default(this._config);
+      this.http = new http_default(this.config);
       const materializer = new attributeMaterializer_default;
       this._registry = new addressRegistry_default({
         client: this,
