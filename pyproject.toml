@@ -34,6 +34,14 @@ dependencies = [
 [project.optional-dependencies]
 development = []
 production = []
+documentation = [
+    "mkdocs",
+    "markdown-exec[ansi]",
+    "mkdocs-material",
+    "mkdocs-table-reader-plugin",
+    "mkdocstrings-python",
+    "openpyxl",
+]
 
 [dependency-groups]
 dev = [
