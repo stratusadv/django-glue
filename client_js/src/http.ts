@@ -1,4 +1,5 @@
 import type GlueConfig from "./config"
+import type {GlueRequestContext} from "./config"
 import {GlueHttpError} from "./errors"
 import {serializeValue, shouldJsonSerializePostData} from "./utils"
 import type {
@@ -8,6 +9,7 @@ import type {
     GlueReceiverEntry,
     GlueRequestEntry,
     GlueResponseEntry,
+    GlueSubmittedForm,
 } from "./wire"
 
 interface GlueRequestOptions {
@@ -17,6 +19,7 @@ interface GlueRequestOptions {
     payload?: unknown
     body?: unknown
     csrfProtected?: boolean
+    credentials?: RequestCredentials
     timeoutSeconds?: number
     signal?: AbortSignal | null
 }
@@ -77,11 +80,22 @@ class GlueHttp {
     }
 
     async sendRequest<TData = unknown>(url: string, requestOptions: GlueRequestOptions = {}): Promise<GlueHttpResponse<TData>> {
-        const timeoutSeconds = requestOptions.timeoutSeconds ?? this._config.requestTimeoutSeconds
         const controller = new AbortController()
-        const timeoutId = setTimeout(() => controller.abort(), timeoutSeconds * 1000)
-        requestOptions.signal?.addEventListener('abort', () => controller.abort(), {once: true})
-        const headers: Record<string, string | null> = {...(requestOptions.headers || {})}
+        if (requestOptions.signal?.aborted) {
+            controller.abort(requestOptions.signal.reason)
+        } else {
+            requestOptions.signal?.addEventListener(
+                'abort',
+                () => controller.abort(requestOptions.signal?.reason),
+                {once: true},
+            )
+        }
+        const headers: Record<string, string> = {}
+        for (const [key, value] of Object.entries(requestOptions.headers || {})) {
+            if (value !== null && value !== undefined) {
+                headers[key] = value
+            }
+        }
         const method = requestOptions.method || 'GET'
         let contentType = requestOptions.contentType
         let payload = requestOptions.payload ?? requestOptions.body
@@ -104,17 +118,53 @@ class GlueHttp {
         }
 
         if (csrfProtected !== false) {
-            headers['X-CSRFToken'] = this.getCookie(this._config.csrfCookieName)
+            const csrfToken = this.getCookie(this._config.csrfCookieName)
+            if (csrfToken !== null) {
+                headers['X-CSRFToken'] = csrfToken
+            }
         }
 
+        const request: GlueRequestContext = {
+            url,
+            method,
+            headers,
+            body: payload as BodyInit | null | undefined,
+            timeoutSeconds: requestOptions.timeoutSeconds ?? this._config.requestTimeoutSeconds,
+            signal: controller.signal,
+        }
+        if (requestOptions.credentials !== undefined) {
+            request.credentials = requestOptions.credentials
+        }
+
+        const configured = this._config.applyRequestConfigurers(request)
+        if (configured) {
+            await configured
+        }
+        if (controller.signal.aborted) {
+            throw controller.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+        }
+
+        const requestHeaders: Record<string, string> = {}
+        for (const [key, value] of Object.entries(request.headers || {})) {
+            if (value !== null && value !== undefined) {
+                requestHeaders[key] = value
+            }
+        }
+
+        const fetchInit: RequestInit = {
+            method: request.method,
+            body: request.body,
+            headers: requestHeaders,
+            signal: controller.signal,
+        }
+        if (request.credentials !== undefined) {
+            fetchInit.credentials = request.credentials
+        }
+
+        const timeoutId = setTimeout(() => controller.abort(), request.timeoutSeconds * 1000)
+
         try {
-            const response = await fetch(url, {
-                method,
-                body: payload as BodyInit | null | undefined,
-                // fetch sends a header whose value is null as the text "null".
-                headers: headers as Record<string, string>,
-                signal: controller.signal,
-            })
+            const response = await fetch(request.url, fetchInit)
 
             if (!response.ok) {
                 throw await this._buildRequestError(response)
@@ -191,7 +241,9 @@ class GlueHttp {
         if (reintroduce) entry.reintroduce = reintroduce
         if (mounted.length) entry.mounted = mounted
         if (childSubmissions) {
-            entry.child_submissions = serializeValue(childSubmissions) as Record<string, GlueChildSubmission>
+            const extracted = this._extractChildSubmissionFiles(childSubmissions)
+            Object.assign(files, extracted.files)
+            entry.child_submissions = extracted.data
         }
         const receiverEntries = receivers.flatMap((receiver): GlueReceiverEntry[] => {
             const extracted = this._extractFiles(serializeValue(receiver.updates || {}) as Record<string, unknown>)
@@ -203,7 +255,9 @@ class GlueHttp {
             }
             if (receiver.mounted?.length) receiverEntry.mounted = receiver.mounted
             if (receiver.childSubmissions) {
-                receiverEntry.child_submissions = serializeValue(receiver.childSubmissions) as Record<string, GlueChildSubmission>
+                const childExtracted = this._extractChildSubmissionFiles(receiver.childSubmissions)
+                if (Object.keys(childExtracted.files).length) return []
+                receiverEntry.child_submissions = childExtracted.data
             }
             return [receiverEntry]
         })
@@ -289,6 +343,52 @@ class GlueHttp {
             if (extracted !== undefined) {
                 data[key] = extracted
             }
+        })
+
+        return {files, data}
+    }
+
+    _childSubmissionFileKey(path: string, fieldKey: string, rowKey?: string): string {
+        return rowKey === undefined
+            ? `child_submissions.${path}.${fieldKey}`
+            : `child_submissions.${path}.forms.${rowKey}.${fieldKey}`
+    }
+
+    _extractChildSubmissionFiles(childSubmissions: Record<string, GlueChildSubmission>) {
+        const files: Record<string, GlueFileValue> = {}
+        const data: Record<string, GlueChildSubmission> = {}
+
+        Object.entries(childSubmissions).forEach(([path, submission]) => {
+            const extracted = this._extractFiles(
+                serializeValue(submission.updates || {}) as Record<string, unknown>,
+            )
+            Object.entries(extracted.files).forEach(([fieldKey, fileValue]) => {
+                files[this._childSubmissionFileKey(path, fieldKey)] = fileValue
+            })
+
+            const extractedSubmission: GlueChildSubmission = {
+                policy_token: submission.policy_token,
+                updates: extracted.data,
+            }
+
+            if (submission.forms) {
+                const forms: Record<string, GlueSubmittedForm> = {}
+                Object.entries(submission.forms).forEach(([rowKey, row]) => {
+                    const rowExtracted = this._extractFiles(
+                        serializeValue(row.updates || {}) as Record<string, unknown>,
+                    )
+                    Object.entries(rowExtracted.files).forEach(([fieldKey, fileValue]) => {
+                        files[this._childSubmissionFileKey(path, fieldKey, rowKey)] = fileValue
+                    })
+                    forms[rowKey] = {
+                        policy_token: row.policy_token,
+                        updates: rowExtracted.data,
+                    }
+                })
+                extractedSubmission.forms = forms
+            }
+
+            data[path] = extractedSubmission
         })
 
         return {files, data}

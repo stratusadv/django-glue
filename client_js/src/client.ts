@@ -1,4 +1,5 @@
 import GlueConfig from "./config"
+import type {GlueConfigOptions} from "./config"
 import GlueHttp from "./http"
 import type {GlueRequestOptions} from "./http"
 import GlueView from "./view"
@@ -18,26 +19,30 @@ import type {GlueClientContext, GlueObjectEntry} from "./wire"
 // the client is written to as a bag of members where it defines them.
 type GlueNamespaces = Record<string, Record<string, unknown>>
 
+type GlueClientOptions = Partial<Omit<GlueClientContext, 'config'>> & {
+    config?: GlueConfigOptions
+}
+
 class GlueClient {
     _onMessage: GlueMessageHandler | null
     _onError: GlueErrorHandler | null
     _directNamespaces: Set<string>
     _publicAddresses: Map<string, string>
-    _config: GlueConfig
+    config: GlueConfig
     http: GlueHttp
     _registry: GlueAddressRegistry
     _dispatcher: GlueResponseDispatcher
 
-    constructor(context: Partial<GlueClientContext>) {
+    constructor(context: GlueClientOptions = {}) {
         this._onMessage = null
         this._onError = null
         this._directNamespaces = new Set()
         this._publicAddresses = new Map()
-        this._config = new GlueConfig({
+        this.config = new GlueConfig({
             ...(context.config || {}),
             urls: context.urls || {},
         })
-        this.http = new GlueHttp(this._config)
+        this.http = new GlueHttp(this.config)
         const materializer = new GlueAttributeMaterializer()
         this._registry = new GlueAddressRegistry({
             client: this,
@@ -161,4 +166,5 @@ class GlueClient {
     }
 }
 
+export type {GlueClientOptions}
 export default GlueClient
