@@ -1,4 +1,4 @@
-__VERSION__ = '1.6.1'
+__VERSION__ = '1.6.2'
 
 # Context
 DJANGO_GLUE_CONTEXT_KEY = 'DJANGO_GLUE_CONTEXT'
