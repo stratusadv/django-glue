@@ -2,7 +2,10 @@ import {afterEach, describe, expect, test} from "bun:test"
 import {Window} from "happy-dom"
 import {createEntry} from "./testUtils"
 
-const bundle = await Bun.file('django_glue/static/django_glue/js/django_glue.js').text()
+const bundles = [
+    ['django_glue.js', await Bun.file('django_glue/static/django_glue/js/django_glue.js').text()],
+    ['django_glue.min.js', await Bun.file('django_glue/static/django_glue/js/django_glue.min.js').text()],
+]
 const windows = []
 
 function createPage() {
@@ -16,7 +19,7 @@ afterEach(async () => {
     await Promise.all(windows.splice(0).map(page => page.happyDOM.close()))
 })
 
-describe('bundled Alpine startup', () => {
+describe.each(bundles)('bundled Alpine startup from %s', (_name, bundle) => {
     test('inline Glue setup and plugins register before Alpine mounts the page once', async () => {
         const page = createPage()
         page.eval(bundle)

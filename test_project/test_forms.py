@@ -49,6 +49,8 @@ class ContactFormSet(Glue.FormSet):
 class TestModelForm(forms.ModelForm):
     """ModelForm for Gorilla model, used in form proxy tests."""
 
+    __test__ = False
+
     class Meta:
         model = Gorilla
         fields = ['name', 'description', 'age', 'weight', 'height']
