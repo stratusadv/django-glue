@@ -1,5 +1,11 @@
 # Changelog for Django Glue
 
+## Unreleased
+
+### Changes
+
+- **`{% django_glue_init %}` loads the minified bundle when `DEBUG` is off.** Pages load `django_glue/js/django_glue.min.js`, about 30 KB with brotli instead of 40 KB, and `DEBUG = True` keeps the readable `django_glue/js/django_glue.js`, as Django's admin does for jQuery. The `?v=` version is a hash of whichever file is served. Django and pytest-django run tests with `DEBUG` off, so if your project matches the bundle by its file name, such as in a preload link or in a test that intercepts the request, match `django_glue.min.js` as well.
+
 ## v1.6.1
 
 ### Features
