@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 from django_glue.glue.options.django.constants import (
     DEFAULT_EXCLUDED_MODEL_FIELD_TYPES,
     DEFAULT_SEARCH_LIMIT,
+    MAX_CHOICE_OFFSET,
     MAX_SEARCH_LENGTH,
     MAX_SEARCH_WORDS,
     QUERYSET_CHOICE_OPTIONS_ATTRIBUTE,
@@ -40,6 +41,7 @@ class QuerySetChoiceOptions:
 
 class RelatedModelChoicesResult(TypedDict):
     results: list[dict[str, Any]]
+    has_more: bool
 
 
 class GlueRelatedModelChoices:
@@ -147,20 +149,44 @@ class GlueRelatedModelChoices:
             if str(value) in choices_by_value
         ]
 
-    def load(self, *, search: str = '', request: HttpRequest) -> RelatedModelChoicesResult:
+    def load(
+        self,
+        *,
+        search: str = '',
+        offset: int = 0,
+        request: HttpRequest,
+    ) -> RelatedModelChoicesResult:
+        _validate_offset(offset)
         queryset = self.queryset
-        if self.is_searchable:
-            words = _search_words(search)
-            if words:
-                queryset = _apply_search(queryset, self.options.search_fields, words)
-            elif not queryset.ordered:
-                queryset = queryset.order_by(queryset.model._meta.pk.name)
-            queryset = queryset[:self.options.search_limit]
+        if not self.is_searchable:
+            if offset > 0:
+                return self.empty()
+            return {
+                'results': [
+                    self.serialize_item(instance, request) for instance in queryset
+                ],
+                'has_more': False,
+            }
+
+        if offset > 0 and offset >= MAX_CHOICE_OFFSET:
+            return self.empty()
+
+        words = _search_words(search)
+        if words:
+            queryset = _apply_search(queryset, self.options.search_fields, words)
+        else:
+            queryset = queryset.order_by(*_deterministic_ordering(queryset))
+
+        limit = self.options.search_limit
+        rows = list(queryset[offset : offset + limit + 1])
+        has_more = len(rows) > limit and (offset + limit) < MAX_CHOICE_OFFSET
+        page_rows = rows[:limit]
 
         return {
             'results': [
-                self.serialize_item(instance, request) for instance in queryset
+                self.serialize_item(instance, request) for instance in page_rows
             ],
+            'has_more': has_more,
         }
 
     def _render_label(self, instance: Model, request: HttpRequest) -> str:
@@ -193,7 +219,7 @@ class GlueRelatedModelChoices:
 
     @staticmethod
     def empty() -> RelatedModelChoicesResult:
-        return {'results': []}
+        return {'results': [], 'has_more': False}
 
 
 def configure_choices(
@@ -279,6 +305,15 @@ def _existing_ordering(queryset: QuerySet) -> tuple[Any, ...]:
     return (queryset.model._meta.pk.name,)
 
 
+def _deterministic_ordering(queryset: QuerySet) -> tuple[Any, ...]:
+    ordering = _existing_ordering(queryset)
+    pk_name = queryset.model._meta.pk.name
+    pk_fields = {pk_name, f'-{pk_name}', 'pk', '-pk'}
+    if any(isinstance(item, str) and item in pk_fields for item in ordering):
+        return ordering
+    return (*ordering, pk_name)
+
+
 def _apply_search(
     queryset: QuerySet,
     search_fields: tuple[str, ...],
@@ -290,10 +325,10 @@ def _apply_search(
             search_filter |= Q(**{f'{search_field}__icontains': word})
 
     queryset = queryset.filter(search_filter)
-    existing_ordering = _existing_ordering(queryset)
+    deterministic_ordering = _deterministic_ordering(queryset)
 
     if len(search_fields) == 1 and len(words) == 1:
-        return queryset.order_by(*existing_ordering)
+        return queryset.order_by(*deterministic_ordering)
 
     aliases_expressions: dict[str, Expression] = {}
     relevance_ordering: list[str] = []
@@ -320,7 +355,13 @@ def _apply_search(
         relevance_ordering.append('-_dg_total_hits')
         relevance_ordering.extend(field_hit_ordering)
 
-    return queryset.annotate(**aliases_expressions).order_by(*relevance_ordering, *existing_ordering)
+    return queryset.annotate(**aliases_expressions).order_by(*relevance_ordering, *deterministic_ordering)
+
+
+def _validate_offset(offset: int) -> None:
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        msg = f'Glue.choices offset must be a non-negative integer, got {offset!r}.'
+        raise ValueError(msg)
 
 
 def _validate_queryset(queryset: QuerySet) -> None:

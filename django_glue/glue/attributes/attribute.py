@@ -23,6 +23,7 @@ from django_glue.encoders import (
     iter_nested_values,
 )
 from django_glue.exceptions import GlueInvalidAttributeError
+from django_glue.glue import address as glue_address
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -31,6 +32,7 @@ if TYPE_CHECKING:
     from django_glue.serialization import GlueSerializer
     from django_glue.glue.attributes.presentation import GlueValueAttributePresentation
     from django_glue.glue.base import BaseGlue
+    from django_glue.glue.file_arguments import FileArgumentSpec
 
 _NAMESPACE_DEPTH_LIMIT = 20
 
@@ -151,9 +153,11 @@ class GlueAttribute:
     expected_type: type[Any] | None = None
     is_nullable: bool = False
     is_declared_child: bool = False
+    child_key: Callable[[Any], Any] | None = None
     allowed_arguments: tuple[str, ...] = ()
     injected_arguments: tuple[str, ...] = ()
     argument_types: Mapping[str, GlueSerializer] = field(default_factory=dict)
+    file_arguments: Mapping[str, FileArgumentSpec] = field(default_factory=dict)
     render_as_html: bool = False
     skip_rerender: bool = False
     getter: Callable[[Any], Any] | None = None
@@ -224,9 +228,13 @@ class GlueAttribute:
         if self.kind == GlueAttributeKind.CHILD and self.value_role is not None:
             msg = f'Child attribute {self.path!r} cannot declare a value role.'
             raise ValueError(msg)
+        if self.kind != GlueAttributeKind.CHILD and self.child_key is not None:
+            msg = f'Non-child attribute {self.path!r} cannot declare a child key.'
+            raise ValueError(msg)
         if self.kind != GlueAttributeKind.CALLABLE and (
             self.allowed_arguments
             or self.injected_arguments
+            or self.file_arguments
             or self.render_as_html
             or self.skip_rerender
         ):
@@ -252,6 +260,22 @@ class GlueAttribute:
         ):
             msg = f'Non-callable attribute {self.path!r} cannot declare a callable target.'
             raise ValueError(msg)
+
+    def resolve_child_key(self, owner: Any) -> Any:
+        if self.child_key is None:
+            msg = f'Child attribute {self.path!r} does not declare a key.'
+            raise RuntimeError(msg)
+        return self.child_key(owner)
+
+    def matches_child_key(self, owner: Any, live_address: str | None) -> bool:
+        if self.child_key is None:
+            return True
+        return glue_address.matches_child_key(
+            live_address,
+            owner.address,
+            self.path,
+            self.child_key(owner),
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

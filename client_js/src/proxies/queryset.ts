@@ -1,6 +1,7 @@
 import type {GlueRecordProxy} from "../runtime/addressRecord"
 import type {GlueProxyOptions} from "../runtime/addressRegistry"
 import BaseGlueProxy from "./base"
+import type {GlueRefreshOptions} from "./base"
 
 const QUERY_CACHE_LIMIT = 64
 
@@ -144,7 +145,7 @@ class GlueQuerySetProxy extends BaseGlueProxy {
         return this.query({slice: {start, stop}})
     }
 
-    async $refresh(options: {submit?: boolean} = {}): Promise<this> {
+    async $refresh(options: GlueRefreshOptions = {}): Promise<this> {
         if (this._viewForSignedQuery() !== this) {
             this._loaded = false
             return this.all()

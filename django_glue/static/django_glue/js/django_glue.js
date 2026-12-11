@@ -40,34 +40,147 @@
   // client_js/django_glue.ts
   var exports_django_glue = {};
   __export(exports_django_glue, {
+    GlueAddressError: () => GlueAddressError,
+    GlueAlpineError: () => GlueAlpineError,
     GlueClient: () => client_default,
+    GlueHttpError: () => GlueHttpError,
+    GlueNetworkError: () => GlueNetworkError,
+    GlueProxyError: () => GlueProxyError,
+    GlueTimeoutError: () => GlueTimeoutError,
+    GlueTransportError: () => GlueTransportError,
+    isGlueTransportError: () => isGlueTransportError,
     parseJsonScriptById: () => parseJsonScriptById,
     resolveUrl: () => resolveUrl
   });
 
   // client_js/src/config.ts
-  class GlueConfig {
-    constructor(config = {}) {
-      const urls = config.urls || {};
-      this.attributeUrlPath = urls.callable_attribute || "/__dg__/callable_attribute/";
-      this.glueViewMediaType = config.glueViewMediaType || "application/vnd.django-glue.view+json";
-      this.requestTimeoutSeconds = config.requestTimeoutSeconds || 30;
-      this.csrfCookieName = config.csrfCookieName || "csrftoken";
-      this._requestConfigurers = new Set;
-      if (config.configureRequest) {
-        const hooks = Array.isArray(config.configureRequest) ? config.configureRequest : [config.configureRequest];
-        hooks.forEach((hook) => this.configureRequest(hook));
+  function toArray(value) {
+    if (value === undefined)
+      return [];
+    return Array.isArray(value) ? value : [value];
+  }
+
+  class GlueHttpConfig {
+    constructor(parent, options = {}) {
+      this._parent = parent;
+      this._maxRetries = 1;
+      this._pingTarget = null;
+      this._autoPing = false;
+      this._pingIntervalSeconds = 2;
+      this._maxPingIntervalSeconds = 30;
+      this._autoPingListeners = new Set;
+      this._beforeRequestHooks = new Set;
+      this._afterResponseHooks = new Set;
+      this._errorHooks = new Set;
+      if (options.timeoutSeconds !== undefined) {
+        this.timeoutSeconds = options.timeoutSeconds;
+      }
+      if (options.csrfCookieName !== undefined) {
+        this.csrfCookieName = options.csrfCookieName;
+      }
+      if (options.maxRetries !== undefined) {
+        this.maxRetries = options.maxRetries;
+      }
+      if (options.pingTarget !== undefined) {
+        this.pingTarget = options.pingTarget;
+      }
+      if (options.autoPing !== undefined) {
+        this.autoPing = options.autoPing;
+      }
+      if (options.pingIntervalSeconds !== undefined) {
+        this.pingIntervalSeconds = options.pingIntervalSeconds;
+      }
+      if (options.maxPingIntervalSeconds !== undefined) {
+        this.maxPingIntervalSeconds = options.maxPingIntervalSeconds;
+      }
+      toArray(options.beforeRequest).forEach((hook) => this.beforeRequest(hook));
+      toArray(options.afterResponse).forEach((hook) => this.afterResponse(hook));
+      toArray(options.onRequestError).forEach((hook) => this.onRequestError(hook));
+    }
+    get timeoutSeconds() {
+      return this._parent.requestTimeoutSeconds;
+    }
+    set timeoutSeconds(value) {
+      this._parent.requestTimeoutSeconds = value;
+    }
+    get csrfCookieName() {
+      return this._parent.csrfCookieName;
+    }
+    set csrfCookieName(value) {
+      this._parent.csrfCookieName = value;
+    }
+    get maxRetries() {
+      return this._maxRetries;
+    }
+    set maxRetries(value) {
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+        throw new RangeError("Glue http.maxRetries must be a non-negative integer.");
+      }
+      this._maxRetries = value;
+    }
+    get pingTarget() {
+      return this._pingTarget;
+    }
+    set pingTarget(value) {
+      if (value !== null && typeof value !== "string" && typeof value !== "function") {
+        throw new TypeError("Glue http.pingTarget must be a URL string, function, or null.");
+      }
+      this._pingTarget = value;
+    }
+    get autoPing() {
+      return this._autoPing;
+    }
+    set autoPing(value) {
+      this._autoPing = Boolean(value);
+      for (const listener of [...this._autoPingListeners]) {
+        listener(this._autoPing);
       }
     }
-    configureRequest(hook) {
+    get pingIntervalSeconds() {
+      return this._pingIntervalSeconds;
+    }
+    set pingIntervalSeconds(value) {
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+        throw new RangeError("Glue http.pingIntervalSeconds must be a non-negative finite number.");
+      }
+      this._pingIntervalSeconds = value;
+    }
+    get maxPingIntervalSeconds() {
+      return this._maxPingIntervalSeconds;
+    }
+    set maxPingIntervalSeconds(value) {
+      if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+        throw new RangeError("Glue http.maxPingIntervalSeconds must be a non-negative finite number.");
+      }
+      this._maxPingIntervalSeconds = value;
+    }
+    _onAutoPingChange(listener) {
+      this._autoPingListeners.add(listener);
+      return () => this._autoPingListeners.delete(listener);
+    }
+    beforeRequest(hook) {
       if (typeof hook !== "function") {
-        throw new TypeError("Glue request configurer must be a function.");
+        throw new TypeError("Glue beforeRequest hook must be a function.");
       }
-      this._requestConfigurers.add(hook);
-      return () => this._requestConfigurers.delete(hook);
+      this._beforeRequestHooks.add(hook);
+      return () => this._beforeRequestHooks.delete(hook);
     }
-    applyRequestConfigurers(request) {
-      const hooks = [...this._requestConfigurers];
+    afterResponse(hook) {
+      if (typeof hook !== "function") {
+        throw new TypeError("Glue afterResponse hook must be a function.");
+      }
+      this._afterResponseHooks.add(hook);
+      return () => this._afterResponseHooks.delete(hook);
+    }
+    onRequestError(hook) {
+      if (typeof hook !== "function") {
+        throw new TypeError("Glue onRequestError hook must be a function.");
+      }
+      this._errorHooks.add(hook);
+      return () => this._errorHooks.delete(hook);
+    }
+    applyBeforeRequest(request) {
+      const hooks = [...this._beforeRequestHooks];
       for (let index = 0;index < hooks.length; index++) {
         const result = hooks[index](request);
         if (result && typeof result.then === "function") {
@@ -80,410 +193,80 @@
         }
       }
     }
+    async applyAfterResponse(response, request) {
+      let current = response;
+      for (const hook of [...this._afterResponseHooks]) {
+        const next = await hook(current, request);
+        if (next instanceof Response) {
+          current = next;
+        }
+      }
+      return current;
+    }
+    getErrorHooks() {
+      return [...this._errorHooks];
+    }
+  }
+
+  class GlueConfig {
+    constructor(config = {}) {
+      const urls = config.urls || {};
+      this.attributeUrlPath = urls.callable_attribute || "/__dg__/callable_attribute/";
+      this.glueViewMediaType = config.glueViewMediaType || "application/vnd.django-glue.view+json";
+      this.requestTimeoutSeconds = config.requestTimeoutSeconds ?? 30;
+      this.csrfCookieName = config.csrfCookieName || "csrftoken";
+      this.http = new GlueHttpConfig(this, config.http);
+      if (config.configureRequest) {
+        toArray(config.configureRequest).forEach((hook) => this.configureRequest(hook));
+      }
+    }
+    configureRequest(hook) {
+      return this.http.beforeRequest(hook);
+    }
+    applyRequestConfigurers(request) {
+      return this.http.applyBeforeRequest(request);
+    }
   }
   var config_default = GlueConfig;
 
-  // client_js/src/errors.ts
-  class GlueHttpError extends Error {
-    constructor({ message, status, code = null, payload = null, responseBody = null }) {
-      super(message);
-      this.name = "GlueHttpError";
-      this.status = status;
-      this.code = code;
-      this.payload = payload;
-      this.responseBody = responseBody;
-    }
-  }
-
-  class GlueProxyError extends Error {
-    constructor(message) {
-      super(message);
-      this.name = "GlueProxyError";
-    }
-  }
-
-  class GlueAddressError extends GlueProxyError {
-    constructor(code, message, address, owner = null, { status = null, details = {} } = {}) {
-      super(`Glue request for address "${address}" failed: ${message}`);
-      this.name = "GlueAddressError";
-      this.code = code;
-      this.address = address;
-      this.owner = owner;
-      this.status = status;
-      this.details = details;
-    }
-  }
-
-  class GlueAlpineError extends Error {
-    constructor(message) {
-      super(message);
-      this.name = "GlueAlpineError";
-    }
-  }
-
-  // client_js/src/utils.ts
-  function isPlainObject(value) {
-    if (Object.prototype.toString.call(value) !== "[object Object]") {
-      return false;
-    }
-    const prototype = Object.getPrototypeOf(value);
-    return prototype === null || prototype === Object.prototype;
-  }
-  function cloneValue(value) {
-    if (value === null || value === undefined) {
-      return value;
-    }
-    if (value instanceof Date) {
-      return new Date(value);
-    }
-    if (Array.isArray(value)) {
-      return value.map((item) => cloneValue(item));
-    }
-    if (isPlainObject(value)) {
-      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneValue(item)]));
-    }
-    return value;
-  }
-  function serializeValue(value) {
-    if (value === null || value === undefined) {
-      return value;
-    }
-    if (typeof value === "function") {
-      return;
-    }
-    if (value instanceof Date) {
-      return value.toISOString();
-    }
-    if (Array.isArray(value)) {
-      return value.map((item) => serializeValue(item));
-    }
-    if (isPlainObject(value)) {
-      return Object.fromEntries(Object.entries(value).filter(([key, item]) => typeof item !== "function" && !key.startsWith("_")).map(([key, item]) => [key, serializeValue(item)]));
-    }
-    return value;
-  }
-  function parseJsonScriptById(scriptId) {
-    return JSON.parse(document.getElementById(scriptId).textContent);
-  }
-  function resolveUrl(urlPathTemplate, kwargs = {}) {
-    let url = urlPathTemplate;
-    for (const [key, value] of Object.entries(kwargs)) {
-      url = url.replace(`\${${key}}`, String(value));
-    }
-    return url;
-  }
-  function shouldJsonSerializePostData(value) {
-    if (typeof value !== "object" || value === null) {
-      return false;
-    }
-    if (value instanceof FormData || value instanceof Blob || value instanceof URLSearchParams) {
-      return false;
-    }
-    const tag = Object.prototype.toString.call(value);
-    return tag === "[object Object]" || tag === "[object Array]";
-  }
-
-  // client_js/src/http.ts
-  class GlueHttp {
-    constructor(config) {
-      this._config = config;
-    }
-    getCookie(name) {
-      if (document?.cookie !== "") {
-        const cookies = document.cookie.split(";").map((cookie) => cookie.trim());
-        for (const cookie of cookies) {
-          if (cookie.substring(0, name.length + 1) === `${name}=`) {
-            return decodeURIComponent(cookie.substring(name.length + 1));
-          }
-        }
-      }
-      return null;
-    }
-    async sendRequest(url, requestOptions = {}) {
-      const controller = new AbortController;
-      if (requestOptions.signal?.aborted) {
-        controller.abort(requestOptions.signal.reason);
-      } else {
-        requestOptions.signal?.addEventListener("abort", () => controller.abort(requestOptions.signal?.reason), { once: true });
-      }
-      const headers = {};
-      for (const [key, value] of Object.entries(requestOptions.headers || {})) {
-        if (value !== null && value !== undefined) {
-          headers[key] = value;
-        }
-      }
-      const method = requestOptions.method || "GET";
-      let contentType = requestOptions.contentType;
-      let payload = requestOptions.payload ?? requestOptions.body;
-      let csrfProtected = requestOptions.csrfProtected;
-      if (method === "GET") {
-        contentType = null;
-        payload = null;
-        csrfProtected = false;
-      }
-      if (contentType && contentType !== "multipart/form-data") {
-        headers["Content-Type"] = contentType;
-      }
-      if (contentType === "application/json" && payload) {
-        payload = shouldJsonSerializePostData(payload) ? JSON.stringify(payload) : payload;
-      }
-      if (csrfProtected !== false) {
-        const csrfToken = this.getCookie(this._config.csrfCookieName);
-        if (csrfToken !== null) {
-          headers["X-CSRFToken"] = csrfToken;
-        }
-      }
-      const request = {
-        url,
-        method,
-        headers,
-        body: payload,
-        timeoutSeconds: requestOptions.timeoutSeconds ?? this._config.requestTimeoutSeconds,
-        signal: controller.signal
-      };
-      if (requestOptions.credentials !== undefined) {
-        request.credentials = requestOptions.credentials;
-      }
-      const configured = this._config.applyRequestConfigurers(request);
-      if (configured) {
-        await configured;
-      }
-      if (controller.signal.aborted) {
-        throw controller.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
-      }
-      const requestHeaders = {};
-      for (const [key, value] of Object.entries(request.headers || {})) {
-        if (value !== null && value !== undefined) {
-          requestHeaders[key] = value;
-        }
-      }
-      const fetchInit = {
-        method: request.method,
-        body: request.body,
-        headers: requestHeaders,
-        signal: controller.signal
-      };
-      if (request.credentials !== undefined) {
-        fetchInit.credentials = request.credentials;
-      }
-      const timeoutId = setTimeout(() => controller.abort(), request.timeoutSeconds * 1000);
-      try {
-        const response = await fetch(request.url, fetchInit);
-        if (!response.ok) {
-          throw await this._buildRequestError(response);
-        }
-        const isJson = (response.headers.get("Content-Type") || "").includes("json");
-        return {
-          ok: response.ok,
-          payload: await response.clone().text(),
-          httpResponse: response,
-          data: isJson ? await response.json() : null
-        };
-      } finally {
-        clearTimeout(timeoutId);
-      }
-    }
-    async get(url, params, headers = {}) {
-      return await this.sendRequest(url, {
-        payload: params,
-        headers
-      });
-    }
-    async postJson(url, data, headers = {}, csrfProtected = true) {
-      return await this.sendRequest(url, {
-        payload: data,
-        method: "POST",
-        headers,
-        contentType: "application/json",
-        csrfProtected
-      });
-    }
-    async postForm(url, data, headers = {}, csrfProtected = true, signal = null) {
-      return await this.sendRequest(url, {
-        payload: data,
-        method: "POST",
-        contentType: "multipart/form-data",
-        headers,
-        csrfProtected,
-        signal
-      });
-    }
-    async sendAttributeRequest({
-      address,
-      policyToken,
-      updates = {},
-      attribute = null,
-      kwargs = {},
-      reintroduce = null,
-      companions = [],
-      mounted = [],
-      childSubmissions = null,
-      receivers = [],
-      signal = null,
-      batch = null
-    }) {
-      const { files, data } = this._extractFiles(serializeValue(updates));
-      const entry = {
-        address,
-        policy_token: policyToken,
-        updates: data
-      };
-      if (attribute !== null)
-        entry.call = { attribute, kwargs };
-      if (reintroduce)
-        entry.reintroduce = reintroduce;
-      if (mounted.length)
-        entry.mounted = mounted;
-      if (childSubmissions) {
-        const extracted = this._extractChildSubmissionFiles(childSubmissions);
-        Object.assign(files, extracted.files);
-        entry.child_submissions = extracted.data;
-      }
-      const receiverEntries = receivers.flatMap((receiver) => {
-        const extracted = this._extractFiles(serializeValue(receiver.updates || {}));
-        if (Object.keys(extracted.files).length)
-          return [];
-        const receiverEntry = {
-          address: receiver.address,
-          policy_token: receiver.policyToken,
-          updates: extracted.data
-        };
-        if (receiver.mounted?.length)
-          receiverEntry.mounted = receiver.mounted;
-        if (receiver.childSubmissions) {
-          const childExtracted = this._extractChildSubmissionFiles(receiver.childSubmissions);
-          if (Object.keys(childExtracted.files).length)
-            return [];
-          receiverEntry.child_submissions = childExtracted.data;
-        }
-        return [receiverEntry];
-      });
-      if (receiverEntries.length)
-        entry.receivers = receiverEntries;
-      const entries = [entry, ...companions.map((companion) => ({
-        address: companion.address,
-        policy_token: companion.policyToken,
-        updates: {}
-      }))];
-      if (!batch?.accepts(entries) || Object.keys(files).length) {
-        return await this._postEntries(entries, files, signal);
-      }
-      return await batch.add(entries);
-    }
-    async _postEntries(entries, files, signal) {
-      const formData = new FormData;
-      formData.append("objects", JSON.stringify(entries));
-      Object.entries(files).forEach(([key, value]) => {
-        if (value instanceof FileList) {
-          Array.from(value).forEach((file) => formData.append(key, file));
-        } else if (Array.isArray(value)) {
-          value.forEach((file) => formData.append(key, file));
-        } else {
-          formData.append(key, value);
-        }
-      });
-      return await this.postForm(this._config.attributeUrlPath, formData, {}, true, signal);
-    }
-    _extractFiles(obj) {
-      const files = {};
-      const data = {};
-      const isFileValue = (value) => value instanceof File || value instanceof Blob || value instanceof FileList;
-      const extractFromValue = (value, key) => {
-        if (isFileValue(value)) {
-          files[key] = value;
-          return;
-        }
-        if (Array.isArray(value)) {
-          const hasFiles = value.some((item) => item instanceof File || item instanceof Blob);
-          if (!hasFiles) {
-            return value;
-          }
-          files[key] = value.filter((item) => item instanceof File || item instanceof Blob);
-          const nonFiles = value.filter((item) => !(item instanceof File || item instanceof Blob));
-          return nonFiles.length > 0 ? nonFiles : undefined;
-        }
-        if (value && typeof value === "object") {
-          const nested = this._extractFiles(value);
-          Object.entries(nested.files).forEach(([nestedKey, fileValue]) => {
-            files[`${key}.${nestedKey}`] = fileValue;
-          });
-          return Object.keys(nested.data).length > 0 ? nested.data : undefined;
-        }
-        return value;
-      };
-      Object.entries(obj || {}).forEach(([key, value]) => {
-        const wrapped = value && typeof value === "object" ? value.value : undefined;
-        if (isFileValue(wrapped)) {
-          files[key] = wrapped;
-          return;
-        }
-        const extracted = extractFromValue(value, key);
-        if (extracted !== undefined) {
-          data[key] = extracted;
-        }
-      });
-      return { files, data };
-    }
-    _childSubmissionFileKey(path, fieldKey, rowKey) {
-      return rowKey === undefined ? `child_submissions.${path}.${fieldKey}` : `child_submissions.${path}.forms.${rowKey}.${fieldKey}`;
-    }
-    _extractChildSubmissionFiles(childSubmissions) {
-      const files = {};
-      const data = {};
-      Object.entries(childSubmissions).forEach(([path, submission]) => {
-        const extracted = this._extractFiles(serializeValue(submission.updates || {}));
-        Object.entries(extracted.files).forEach(([fieldKey, fileValue]) => {
-          files[this._childSubmissionFileKey(path, fieldKey)] = fileValue;
-        });
-        const extractedSubmission = {
-          policy_token: submission.policy_token,
-          updates: extracted.data
-        };
-        if (submission.forms) {
-          const forms = {};
-          Object.entries(submission.forms).forEach(([rowKey, row]) => {
-            const rowExtracted = this._extractFiles(serializeValue(row.updates || {}));
-            Object.entries(rowExtracted.files).forEach(([fieldKey, fileValue]) => {
-              files[this._childSubmissionFileKey(path, fieldKey, rowKey)] = fileValue;
-            });
-            forms[rowKey] = {
-              policy_token: row.policy_token,
-              updates: rowExtracted.data
-            };
-          });
-          extractedSubmission.forms = forms;
-        }
-        data[path] = extractedSubmission;
-      });
-      return { files, data };
-    }
-    async _buildRequestError(response) {
-      const body = await response.text();
-      let payload = null;
-      try {
-        payload = JSON.parse(body);
-      } catch (_) {}
-      const errorData = payload?.result?.error || payload?.error;
-      return new GlueHttpError({
-        message: errorData?.message || body,
-        status: response.status,
-        code: errorData?.code,
-        payload: errorData || null,
-        responseBody: body
-      });
-    }
-  }
-
+  // client_js/src/batch.ts
   class GlueRequestBatch {
-    constructor(http, size) {
+    constructor(http, size = null) {
       this._http = http;
       this._size = size;
       this._pending = [];
       this._timer = null;
       this._sent = false;
+      this._reservations = 0;
+      this._closed = false;
+    }
+    get isOpen() {
+      return !this._sent && !this._closed;
+    }
+    reserve() {
+      if (this._sent || this._closed)
+        return this;
+      this._reservations += 1;
+      if (this._timer !== null) {
+        clearTimeout(this._timer);
+        this._timer = null;
+      }
+      return this;
+    }
+    settleReservation() {
+      if (this._reservations > 0) {
+        this._reservations -= 1;
+      }
+      this._maybeFlush();
+      return this;
+    }
+    close() {
+      this._closed = true;
+      this._maybeFlush();
+      return this;
     }
     accepts(entries) {
-      if (this._sent)
+      if (this._sent || this._closed && this._reservations === 0)
         return false;
       const addresses = new Set(this._pending.flatMap((item) => item.entries.map((entry) => entry.address)));
       return entries.every((entry) => !addresses.has(entry.address));
@@ -491,17 +274,40 @@
     add(entries) {
       return new Promise((resolve, reject) => {
         this._pending.push({ entries, resolve, reject });
-        if (this._pending.length >= this._size)
-          this._send();
-        else
-          this._timer ??= setTimeout(() => this._send(), 0);
+        this._maybeFlush();
       });
     }
+    _maybeFlush() {
+      if (this._sent || this._reservations > 0)
+        return;
+      if (this._closed) {
+        this._send();
+        return;
+      }
+      if (this._size !== null && this._pending.length >= this._size) {
+        this._send();
+        return;
+      }
+      if (this._pending.length > 0 && this._timer === null) {
+        this._timer = setTimeout(() => {
+          this._timer = null;
+          if (!this._sent && this._reservations === 0) {
+            this._send();
+          }
+        }, 0);
+      }
+    }
     async _send() {
-      if (this._timer !== null)
+      if (this._sent)
+        return;
+      if (this._timer !== null) {
         clearTimeout(this._timer);
+        this._timer = null;
+      }
       this._sent = true;
       const pending = this._pending;
+      if (!pending.length)
+        return;
       try {
         const response = await this._http._postEntries(pending.flatMap((item) => item.entries), {}, null);
         const owners = new Map(pending.flatMap((item, index) => item.entries.map((entry) => [entry.address, index])));
@@ -520,7 +326,6 @@
       }
     }
   }
-  var http_default = GlueHttp;
 
   // node_modules/alpinejs/dist/module.esm.js
   var flushPending = false;
@@ -4168,6 +3973,71 @@ ${expression ? 'Expression: "' + expression + `"
   }
   var module_default2 = src_default2;
 
+  // client_js/src/errors.ts
+  class GlueHttpError extends Error {
+    constructor({ message, status, code = null, payload = null, responseBody = null }) {
+      super(message);
+      this.name = "GlueHttpError";
+      this.status = status;
+      this.code = code;
+      this.payload = payload;
+      this.responseBody = responseBody;
+    }
+  }
+
+  class GlueProxyError extends Error {
+    constructor(message) {
+      super(message);
+      this.name = "GlueProxyError";
+    }
+  }
+
+  class GlueAddressError extends GlueProxyError {
+    constructor(code, message, address, owner = null, { status = null, details = {} } = {}) {
+      super(`Glue request for address "${address}" failed: ${message}`);
+      this.name = "GlueAddressError";
+      this.code = code;
+      this.address = address;
+      this.owner = owner;
+      this.status = status;
+      this.details = details;
+    }
+  }
+
+  class GlueAlpineError extends Error {
+    constructor(message) {
+      super(message);
+      this.name = "GlueAlpineError";
+    }
+  }
+
+  class GlueTransportError extends Error {
+    constructor(message, options) {
+      super(message);
+      this.isTransportError = true;
+      this.name = "GlueTransportError";
+      this.cause = options?.cause;
+    }
+  }
+
+  class GlueNetworkError extends GlueTransportError {
+    constructor(message, options) {
+      super(message, options);
+      this.name = "GlueNetworkError";
+    }
+  }
+
+  class GlueTimeoutError extends GlueTransportError {
+    constructor(message, timeoutSeconds, options) {
+      super(message, options);
+      this.name = "GlueTimeoutError";
+      this.timeoutSeconds = timeoutSeconds;
+    }
+  }
+  function isGlueTransportError(error2) {
+    return error2 instanceof GlueTransportError || error2 instanceof GlueHttpError && error2.status >= 500;
+  }
+
   // client_js/src/alpine.ts
   module_default.plugin(module_default2);
   module_default.magic("glue", (element) => globalThis.Glue?.from(element) || null);
@@ -4176,6 +4046,62 @@ ${expression ? 'Expression: "' + expression + `"
     if (proxy)
       module_default.addScopeToNode(element, { component: proxy });
   }).before("data");
+  function parsePollIntervalMs(modifiers) {
+    for (const modifier of modifiers) {
+      const match = modifier.match(/^(\d+)(ms|s)$/);
+      if (!match)
+        continue;
+      const amount = Number(match[1]);
+      return match[2] === "s" ? amount * 1000 : amount;
+    }
+    return 2000;
+  }
+  module_default.directive("glue-poll", (element, { modifiers, expression }, { evaluateLater, cleanup }) => {
+    const proxy = globalThis.Glue?.from(element);
+    if (!proxy)
+      return;
+    const intervalMs = parsePollIntervalMs(modifiers);
+    const pauseWhenHidden = !modifiers.includes("background");
+    const onlyWhenVisible = modifiers.includes("visible");
+    const silent = !modifiers.includes("loading");
+    const immediate = modifiers.includes("immediate");
+    let isVisible = true;
+    let observer = null;
+    if (onlyWhenVisible && typeof IntersectionObserver !== "undefined") {
+      observer = new IntersectionObserver((entries) => {
+        if (entries.length) {
+          isVisible = entries[entries.length - 1].isIntersecting;
+        }
+      });
+      observer.observe(element);
+    }
+    const trimmed = expression.trim();
+    const wrappedExpression = trimmed ? /^[\n\s]*(?:if\s*\(|let\b|const\b|var\b|for\b|while\b|try\b)/.test(trimmed) ? `({ __gluePollResult: (async () => { ${trimmed} })() })` : `({ __gluePollResult: (${trimmed.replace(/;+$/, "")}) })` : "";
+    const evaluate = wrappedExpression ? evaluateLater(wrappedExpression) : null;
+    const run = evaluate ? ({ silent: runSilent }) => new Promise((resolve, reject) => {
+      const invoke = () => evaluate((wrapper) => {
+        const raw = wrapper && typeof wrapper === "object" && "__gluePollResult" in wrapper ? wrapper.__gluePollResult : wrapper;
+        const result = typeof raw === "function" ? raw() : raw;
+        Promise.resolve(result).then(() => resolve(), reject);
+      });
+      if (runSilent && proxy._client) {
+        proxy._client._runSilently(invoke);
+      } else {
+        invoke();
+      }
+    }) : undefined;
+    const stop = proxy.$poll(intervalMs, {
+      pauseWhenHidden,
+      silent,
+      immediate,
+      when: () => element.isConnected && (!onlyWhenVisible || isVisible && !element.hidden),
+      run
+    });
+    cleanup(() => {
+      stop();
+      observer?.disconnect();
+    });
+  });
   var installed = false;
   var started2 = false;
   function installAlpine() {
@@ -4219,6 +4145,906 @@ ${expression ? 'Expression: "' + expression + `"
       return;
     module_default.addScopeToNode(element, { component: proxy });
   }
+
+  // client_js/src/subscribers.ts
+  class GlueSubscriberSet {
+    constructor(label) {
+      this._handlers = new Set;
+      this._label = label;
+    }
+    get size() {
+      return this._handlers.size;
+    }
+    get first() {
+      return this._handlers.values().next().value ?? null;
+    }
+    subscribe(callback) {
+      if (callback === null) {
+        this._handlers.clear();
+        return () => false;
+      }
+      if (typeof callback !== "function") {
+        throw new TypeError(`Glue ${this._label} callback must be a function or null.`);
+      }
+      this._handlers.add(callback);
+      return () => this._handlers.delete(callback);
+    }
+    clear() {
+      this._handlers.clear();
+    }
+    emit(payload) {
+      if (this._handlers.size === 0)
+        return false;
+      for (const handler of [...this._handlers]) {
+        try {
+          handler(payload);
+        } catch (error2) {
+          console.error(error2);
+        }
+      }
+      return true;
+    }
+  }
+  var subscribers_default = GlueSubscriberSet;
+
+  // client_js/src/reachability.ts
+  class GlueHttpReachability {
+    constructor(config) {
+      this._config = config;
+      this._state = reactive3({
+        status: "online",
+        lastError: null
+      });
+      this._listeners = new subscribers_default("http status listener");
+      this._reconnectListeners = new subscribers_default("http reconnect listener");
+      this._wasOffline = false;
+      this._pingTimer = null;
+      this._pingAttempt = 0;
+      this._inFlightPing = null;
+      this._destroyed = false;
+      this._unsubscribeAutoPing = config.http._onAutoPingChange((enabled) => {
+        if (!enabled) {
+          this._clearPingTimer();
+        } else if (!this._destroyed && this._state.status === "offline" && !this._inFlightPing) {
+          this._schedulePing();
+        }
+      });
+      this._onOffline = () => {
+        this.markOffline(new GlueNetworkError("Browser is offline."));
+      };
+      this._onOnline = () => {
+        if (!this._destroyed && this._state.status !== "online") {
+          this.ping();
+        }
+      };
+      if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+        window.addEventListener("offline", this._onOffline);
+        window.addEventListener("online", this._onOnline);
+      }
+    }
+    get status() {
+      return this._state.status;
+    }
+    get online() {
+      return this._state.status === "online";
+    }
+    get offline() {
+      return !this.online;
+    }
+    get lastError() {
+      return this._state.lastError;
+    }
+    onStatusChange(listener) {
+      if (listener === null || typeof listener !== "function") {
+        throw new TypeError("Glue http status listener must be a function.");
+      }
+      return this._listeners.subscribe(listener);
+    }
+    onReconnect(listener) {
+      if (listener === null || typeof listener !== "function") {
+        throw new TypeError("Glue http reconnect listener must be a function.");
+      }
+      return this._reconnectListeners.subscribe(listener);
+    }
+    markOnline() {
+      const previousStatus = this._state.status;
+      const reconnected = this._wasOffline;
+      this._wasOffline = false;
+      this._clearPingTimer();
+      this._pingAttempt = 0;
+      this._state.status = "online";
+      this._state.lastError = null;
+      if (previousStatus !== "online") {
+        const state = this._buildState(previousStatus);
+        this._listeners.emit(state);
+        if (reconnected) {
+          this._reconnectListeners.emit(state);
+        }
+      }
+    }
+    markOffline(error2 = null) {
+      const previousStatus = this._state.status;
+      this._wasOffline = true;
+      this._state.status = "offline";
+      this._state.lastError = error2 === undefined ? null : error2;
+      if (this._config.http.autoPing && !this._destroyed) {
+        this._schedulePing();
+      }
+      if (previousStatus !== "offline") {
+        this._listeners.emit(this._buildState(previousStatus));
+      }
+    }
+    async ping() {
+      if (this._inFlightPing) {
+        return await this._inFlightPing;
+      }
+      this._clearPingTimer();
+      const previousStatus = this._state.status;
+      this._state.status = "checking";
+      if (previousStatus !== "checking") {
+        this._listeners.emit(this._buildState(previousStatus));
+      }
+      this._inFlightPing = (async () => {
+        try {
+          const pingTarget = this._config.http.pingTarget;
+          if (typeof pingTarget === "function") {
+            await pingTarget();
+          } else {
+            await this._runUrlProbe();
+          }
+          this.markOnline();
+          return true;
+        } catch (error2) {
+          this.markOffline(error2);
+          return false;
+        } finally {
+          this._inFlightPing = null;
+        }
+      })();
+      return await this._inFlightPing;
+    }
+    async _runUrlProbe() {
+      const pingTarget = this._config.http.pingTarget;
+      const controller = new AbortController;
+      const request = {
+        url: typeof pingTarget === "string" ? pingTarget : this._config.attributeUrlPath,
+        method: typeof pingTarget === "string" ? "GET" : "HEAD",
+        headers: {},
+        body: undefined,
+        timeoutSeconds: this._config.requestTimeoutSeconds,
+        signal: controller.signal
+      };
+      const configured = this._config.http.applyBeforeRequest(request);
+      if (configured) {
+        await configured;
+      }
+      const headers = {};
+      for (const [key, value] of Object.entries(request.headers || {})) {
+        if (value !== null && value !== undefined) {
+          headers[key] = value;
+        }
+      }
+      let timedOut = false;
+      const timeoutId = setTimeout(() => {
+        timedOut = true;
+        controller.abort();
+      }, request.timeoutSeconds * 1000);
+      try {
+        const init = {
+          method: request.method,
+          headers,
+          signal: controller.signal
+        };
+        if (request.credentials !== undefined) {
+          init.credentials = request.credentials;
+        }
+        const response = await fetch(request.url, init);
+        if (response.status >= 500) {
+          throw new GlueHttpError({
+            message: `Reachability probe failed with status ${response.status}.`,
+            status: response.status
+          });
+        }
+      } catch (error2) {
+        if (error2 instanceof GlueHttpError || error2 instanceof GlueTransportError) {
+          throw error2;
+        }
+        if (timedOut) {
+          throw new GlueTimeoutError(`Reachability probe to ${request.url} timed out after ${request.timeoutSeconds}s.`, request.timeoutSeconds, { cause: error2 });
+        }
+        throw new GlueNetworkError(error2 instanceof Error ? error2.message : "Reachability probe failed.", { cause: error2 });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    }
+    destroy() {
+      this._destroyed = true;
+      this._clearPingTimer();
+      this._unsubscribeAutoPing();
+      if (typeof window !== "undefined" && typeof window.removeEventListener === "function") {
+        window.removeEventListener("offline", this._onOffline);
+        window.removeEventListener("online", this._onOnline);
+      }
+    }
+    _schedulePing() {
+      if (this._pingTimer !== null || this._destroyed || !this._config.http.autoPing) {
+        return;
+      }
+      const delay = Math.min(this._config.http.pingIntervalSeconds * 2 ** this._pingAttempt, this._config.http.maxPingIntervalSeconds) * 1000;
+      this._pingAttempt += 1;
+      this._pingTimer = setTimeout(() => {
+        this._pingTimer = null;
+        if (!this._destroyed) {
+          this.ping();
+        }
+      }, delay);
+    }
+    _clearPingTimer() {
+      if (this._pingTimer !== null) {
+        clearTimeout(this._pingTimer);
+        this._pingTimer = null;
+      }
+    }
+    _buildState(previousStatus) {
+      return {
+        status: this._state.status,
+        previousStatus,
+        online: this.online,
+        offline: this.offline,
+        lastError: this._state.lastError
+      };
+    }
+  }
+
+  // client_js/src/downloads.ts
+  function sanitizeFilename(name) {
+    const base = name.trim().split(/[\\/]/).pop()?.trim() || "";
+    return base || null;
+  }
+  function parseContentDispositionFilename(header) {
+    if (!header)
+      return null;
+    const extMatch = header.match(/(?:^|;)\s*filename\*\s*=\s*(?:"([^"]*)"|([^;]+))/i);
+    if (extMatch) {
+      const rawExt = (extMatch[1] ?? extMatch[2] ?? "").trim();
+      const parts = rawExt.split("'");
+      const encoded = parts.length >= 3 ? parts.slice(2).join("'") : rawExt;
+      let decoded = encoded;
+      try {
+        decoded = decodeURIComponent(encoded);
+      } catch {}
+      const sanitized = sanitizeFilename(decoded);
+      if (sanitized)
+        return sanitized;
+    }
+    const basicMatch = header.match(/(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;]+))/i);
+    if (basicMatch) {
+      const raw = basicMatch[1] !== undefined ? basicMatch[1].replace(/\\(.)/g, "$1") : (basicMatch[2] ?? "").trim();
+      const sanitized = sanitizeFilename(raw);
+      if (sanitized)
+        return sanitized;
+    }
+    return null;
+  }
+  function filenameFromUrl(url) {
+    try {
+      const parsed = new URL(url, "http://glue.invalid");
+      const segment = parsed.pathname.split("/").pop() || "";
+      if (!segment)
+        return null;
+      return sanitizeFilename(decodeURIComponent(segment));
+    } catch {
+      return null;
+    }
+  }
+  function assertSameOriginUrl(url) {
+    const trimmed = String(url ?? "").trim();
+    if (!trimmed) {
+      throw new GlueProxyError("Download URL must be a non-empty string.");
+    }
+    const hasWindowOrigin = typeof window !== "undefined" && Boolean(window.location?.origin) && window.location.origin !== "null";
+    const baseOrigin = hasWindowOrigin ? window.location.origin : "http://glue.invalid";
+    const baseHref = hasWindowOrigin ? window.location.href || baseOrigin : baseOrigin;
+    let parsed;
+    try {
+      parsed = new URL(trimmed, baseHref);
+    } catch {
+      throw new GlueProxyError(`Invalid download URL "${url}".`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new GlueProxyError(`Unsupported download URL protocol "${parsed.protocol}" for "${url}".`);
+    }
+    if (parsed.origin !== baseOrigin) {
+      throw new GlueProxyError(`Cross-origin URL "${url}" is not allowed.`);
+    }
+  }
+  function triggerBlobDownload(blob, filename = "download") {
+    if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+      return;
+    }
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement("a");
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    anchor.style.display = "none";
+    document.body?.appendChild(anchor);
+    try {
+      anchor.click();
+    } finally {
+      anchor.remove();
+      URL.revokeObjectURL?.(objectUrl);
+    }
+  }
+  function base64ToBlob(contentBase64, contentType = "application/octet-stream") {
+    const binary = atob(contentBase64.replace(/\s+/g, ""));
+    const bytes = new Uint8Array(binary.length);
+    for (let index = 0;index < binary.length; index++) {
+      bytes[index] = binary.charCodeAt(index);
+    }
+    return new Blob([bytes], { type: contentType || "application/octet-stream" });
+  }
+
+  // client_js/src/utils.ts
+  function isPlainObject(value) {
+    if (Object.prototype.toString.call(value) !== "[object Object]") {
+      return false;
+    }
+    const prototype = Object.getPrototypeOf(value);
+    return prototype === null || prototype === Object.prototype;
+  }
+  function cloneValue(value) {
+    if (value === null || value === undefined) {
+      return value;
+    }
+    if (value instanceof Date) {
+      return new Date(value);
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => cloneValue(item));
+    }
+    if (isPlainObject(value)) {
+      return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, cloneValue(item)]));
+    }
+    return value;
+  }
+  function serializeValue(value) {
+    if (value === null || value === undefined) {
+      return value;
+    }
+    if (typeof value === "function") {
+      return;
+    }
+    if (value instanceof Date) {
+      return value.toISOString();
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => serializeValue(item));
+    }
+    if (isPlainObject(value)) {
+      return Object.fromEntries(Object.entries(value).filter(([key, item]) => typeof item !== "function" && !key.startsWith("_")).map(([key, item]) => [key, serializeValue(item)]));
+    }
+    return value;
+  }
+  function parseJsonScriptById(scriptId) {
+    return JSON.parse(document.getElementById(scriptId).textContent);
+  }
+  function resolveUrl(urlPathTemplate, kwargs = {}) {
+    let url = urlPathTemplate;
+    for (const [key, value] of Object.entries(kwargs)) {
+      url = url.replace(`\${${key}}`, String(value));
+    }
+    return url;
+  }
+  function shouldJsonSerializePostData(value) {
+    if (typeof value !== "object" || value === null) {
+      return false;
+    }
+    if (value instanceof FormData || value instanceof Blob || value instanceof URLSearchParams) {
+      return false;
+    }
+    const tag = Object.prototype.toString.call(value);
+    return tag === "[object Object]" || tag === "[object Array]";
+  }
+
+  // client_js/src/http.ts
+  function isReadableStream(value) {
+    return typeof ReadableStream !== "undefined" && value instanceof ReadableStream;
+  }
+
+  class GlueHttp {
+    constructor(config) {
+      this._config = config;
+      this._reachability = new GlueHttpReachability(this._config);
+    }
+    get status() {
+      return this._reachability.status;
+    }
+    get online() {
+      return this._reachability.online;
+    }
+    get offline() {
+      return this._reachability.offline;
+    }
+    get lastError() {
+      return this._reachability.lastError;
+    }
+    onStatusChange(listener) {
+      return this._reachability.onStatusChange(listener);
+    }
+    onReconnect(listener) {
+      return this._reachability.onReconnect(listener);
+    }
+    ping() {
+      return this._reachability.ping();
+    }
+    markOnline() {
+      this._reachability.markOnline();
+    }
+    markOffline(error2 = null) {
+      this._reachability.markOffline(error2);
+    }
+    destroy() {
+      this._reachability.destroy();
+    }
+    getCookie(name) {
+      if (document?.cookie !== "") {
+        const cookies = document.cookie.split(";").map((cookie) => cookie.trim());
+        for (const cookie of cookies) {
+          if (cookie.substring(0, name.length + 1) === `${name}=`) {
+            return decodeURIComponent(cookie.substring(name.length + 1));
+          }
+        }
+      }
+      return null;
+    }
+    assertSameOriginUrl(url) {
+      assertSameOriginUrl(url);
+    }
+    async sendRequest(url, requestOptions = {}) {
+      const handleAttemptError = async (error2, request, attempt) => {
+        const errorHooks = this._config.http.getErrorHooks();
+        if (!errorHooks.length) {
+          throw error2;
+        }
+        const rawBody = requestOptions.payload ?? requestOptions.body;
+        const canRetry = attempt < this._config.http.maxRetries && !isReadableStream(rawBody) && !isReadableStream(request.body) && !requestOptions.signal?.aborted;
+        let retriedPromise = null;
+        const retry = async () => {
+          if (!canRetry) {
+            throw error2;
+          }
+          if (!retriedPromise) {
+            retriedPromise = executeAttempt(attempt + 1);
+          }
+          return await retriedPromise;
+        };
+        const context = {
+          error: error2,
+          request,
+          attempt,
+          retry
+        };
+        for (const hook of errorHooks) {
+          const result = await hook(context);
+          if (result && typeof result === "object" && "httpResponse" in result) {
+            return result;
+          }
+        }
+        if (retriedPromise) {
+          return await retriedPromise;
+        }
+        throw error2;
+      };
+      const executeAttempt = async (attempt) => {
+        const controller = new AbortController;
+        const onCallerAbort = () => controller.abort(requestOptions.signal?.reason);
+        if (requestOptions.signal?.aborted) {
+          controller.abort(requestOptions.signal.reason);
+        } else {
+          requestOptions.signal?.addEventListener("abort", onCallerAbort, { once: true });
+        }
+        try {
+          const headers = {};
+          for (const [key, value] of Object.entries(requestOptions.headers || {})) {
+            if (value !== null && value !== undefined) {
+              headers[key] = value;
+            }
+          }
+          const method = requestOptions.method || "GET";
+          let contentType = requestOptions.contentType;
+          let payload = requestOptions.payload ?? requestOptions.body;
+          let csrfProtected = requestOptions.csrfProtected;
+          if (method === "GET") {
+            contentType = null;
+            payload = null;
+            csrfProtected = false;
+          }
+          if (contentType && contentType !== "multipart/form-data") {
+            headers["Content-Type"] = contentType;
+          }
+          if (contentType === "application/json" && payload) {
+            payload = shouldJsonSerializePostData(payload) ? JSON.stringify(payload) : payload;
+          }
+          if (csrfProtected !== false) {
+            const csrfToken = this.getCookie(this._config.csrfCookieName);
+            if (csrfToken !== null) {
+              headers["X-CSRFToken"] = csrfToken;
+            }
+          }
+          const request = {
+            url,
+            method,
+            headers,
+            body: payload,
+            timeoutSeconds: requestOptions.timeoutSeconds ?? this._config.requestTimeoutSeconds,
+            signal: controller.signal
+          };
+          if (requestOptions.credentials !== undefined) {
+            request.credentials = requestOptions.credentials;
+          }
+          const configured = this._config.http.applyBeforeRequest(request);
+          if (configured) {
+            await configured;
+          }
+          if (controller.signal.aborted) {
+            throw controller.signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+          }
+          const requestHeaders = {};
+          for (const [key, value] of Object.entries(request.headers || {})) {
+            if (value !== null && value !== undefined) {
+              requestHeaders[key] = value;
+            }
+          }
+          const fetchInit = {
+            method: request.method,
+            body: request.body,
+            headers: requestHeaders,
+            signal: controller.signal
+          };
+          if (request.credentials !== undefined) {
+            fetchInit.credentials = request.credentials;
+          }
+          let timedOut = false;
+          const timeoutId = setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, request.timeoutSeconds * 1000);
+          try {
+            const readTimedOrNetwork = async (operation) => {
+              try {
+                return await operation();
+              } catch (error2) {
+                clearTimeout(timeoutId);
+                if (timedOut) {
+                  const timeoutError = new GlueTimeoutError(`Request to ${request.url} timed out after ${request.timeoutSeconds}s.`, request.timeoutSeconds, { cause: error2 });
+                  this._reachability.markOffline(timeoutError);
+                  throw timeoutError;
+                }
+                if (controller.signal.aborted) {
+                  throw error2;
+                }
+                if (error2 instanceof TypeError) {
+                  const networkError = new GlueNetworkError(error2.message, { cause: error2 });
+                  this._reachability.markOffline(networkError);
+                  throw networkError;
+                }
+                throw error2;
+              }
+            };
+            let response;
+            try {
+              response = await fetch(request.url, fetchInit);
+            } catch (error2) {
+              clearTimeout(timeoutId);
+              if (timedOut) {
+                const timeoutError = new GlueTimeoutError(`Request to ${request.url} timed out after ${request.timeoutSeconds}s.`, request.timeoutSeconds, { cause: error2 });
+                this._reachability.markOffline(timeoutError);
+                return await handleAttemptError(timeoutError, request, attempt);
+              }
+              if (controller.signal.aborted) {
+                throw error2;
+              }
+              const networkError = new GlueNetworkError(error2 instanceof Error ? error2.message : "Network request failed.", { cause: error2 });
+              this._reachability.markOffline(networkError);
+              return await handleAttemptError(networkError, request, attempt);
+            }
+            try {
+              response = await readTimedOrNetwork(() => this._config.http.applyAfterResponse(response, request));
+              if (!response.ok) {
+                const httpError = await readTimedOrNetwork(() => this._buildRequestError(response));
+                if (httpError.status >= 500) {
+                  this._reachability.markOffline(httpError);
+                } else {
+                  this._reachability.markOnline();
+                }
+                clearTimeout(timeoutId);
+                return await handleAttemptError(httpError, request, attempt);
+              }
+              if (requestOptions.responseType === "blob") {
+                const blob = await readTimedOrNetwork(() => response.blob());
+                this._reachability.markOnline();
+                return {
+                  ok: response.ok,
+                  payload: "",
+                  httpResponse: response,
+                  data: blob
+                };
+              }
+              const isJson = (response.headers.get("Content-Type") || "").includes("json");
+              const payload = await readTimedOrNetwork(() => response.clone().text());
+              const parsedData = isJson ? await readTimedOrNetwork(() => response.json()) : null;
+              this._reachability.markOnline();
+              return {
+                ok: response.ok,
+                payload,
+                httpResponse: response,
+                data: parsedData
+              };
+            } catch (error2) {
+              if (error2 instanceof GlueTransportError) {
+                return await handleAttemptError(error2, request, attempt);
+              }
+              throw error2;
+            }
+          } finally {
+            clearTimeout(timeoutId);
+          }
+        } finally {
+          requestOptions.signal?.removeEventListener("abort", onCallerAbort);
+        }
+      };
+      return await executeAttempt(0);
+    }
+    async get(url, params, headers = {}) {
+      return await this.sendRequest(url, {
+        payload: params,
+        headers
+      });
+    }
+    async postJson(url, data, headers = {}, csrfProtected = true) {
+      return await this.sendRequest(url, {
+        payload: data,
+        method: "POST",
+        headers,
+        contentType: "application/json",
+        csrfProtected
+      });
+    }
+    async postForm(url, data, headers = {}, csrfProtected = true, signal = null) {
+      return await this.sendRequest(url, {
+        payload: data,
+        method: "POST",
+        contentType: "multipart/form-data",
+        headers,
+        csrfProtected,
+        signal
+      });
+    }
+    async getBlob(url, requestOptions = {}) {
+      this.assertSameOriginUrl(url);
+      return await this.sendRequest(url, {
+        ...requestOptions,
+        responseType: "blob"
+      });
+    }
+    async download(url, optionsOrFilename = {}) {
+      const options = typeof optionsOrFilename === "string" ? { filename: optionsOrFilename } : optionsOrFilename;
+      const { filename: explicitFilename, ...requestOptions } = options;
+      const response = await this.getBlob(url, requestOptions);
+      const blob = response.data;
+      const headerFilename = parseContentDispositionFilename(response.httpResponse.headers.get("Content-Disposition"));
+      const filename = explicitFilename || headerFilename || filenameFromUrl(url) || "download";
+      this.triggerBlobDownload(blob, filename);
+      return { blob, filename, response };
+    }
+    triggerBlobDownload(blob, filename = "download") {
+      triggerBlobDownload(blob, filename);
+    }
+    base64ToBlob(contentBase64, contentType = "application/octet-stream") {
+      return base64ToBlob(contentBase64, contentType);
+    }
+    async sendAttributeRequest({
+      address,
+      policyToken,
+      updates = {},
+      attribute = null,
+      kwargs = {},
+      reintroduce = null,
+      companions = [],
+      mounted = [],
+      htmlHash = null,
+      childSubmissions = null,
+      receivers = [],
+      signal = null,
+      batch = null,
+      onBatchSettled
+    }) {
+      const { files, data } = this._extractFiles(serializeValue(updates));
+      const entry = {
+        address,
+        policy_token: policyToken,
+        updates: data
+      };
+      if (attribute !== null) {
+        const extractedKwargs = this._extractFiles(kwargs, { preserveEmptyObjects: true });
+        Object.entries(extractedKwargs.files).forEach(([key, fileValue]) => {
+          files[`call_kwargs.${key}`] = fileValue;
+        });
+        entry.call = { attribute, kwargs: extractedKwargs.data };
+      }
+      if (reintroduce)
+        entry.reintroduce = reintroduce;
+      if (mounted.length)
+        entry.mounted = mounted;
+      if (htmlHash)
+        entry.html_hash = htmlHash;
+      if (childSubmissions) {
+        const extracted = this._extractChildSubmissionFiles(childSubmissions);
+        Object.assign(files, extracted.files);
+        entry.child_submissions = extracted.data;
+      }
+      const receiverEntries = receivers.flatMap((receiver) => {
+        const extracted = this._extractFiles(serializeValue(receiver.updates || {}));
+        if (Object.keys(extracted.files).length)
+          return [];
+        const receiverEntry = {
+          address: receiver.address,
+          policy_token: receiver.policyToken,
+          updates: extracted.data
+        };
+        if (receiver.mounted?.length)
+          receiverEntry.mounted = receiver.mounted;
+        if (receiver.htmlHash)
+          receiverEntry.html_hash = receiver.htmlHash;
+        if (receiver.childSubmissions) {
+          const childExtracted = this._extractChildSubmissionFiles(receiver.childSubmissions);
+          if (Object.keys(childExtracted.files).length)
+            return [];
+          receiverEntry.child_submissions = childExtracted.data;
+        }
+        return [receiverEntry];
+      });
+      if (receiverEntries.length)
+        entry.receivers = receiverEntries;
+      const entries = [entry, ...companions.map((companion) => ({
+        address: companion.address,
+        policy_token: companion.policyToken,
+        updates: {}
+      }))];
+      if (!batch?.accepts(entries) || Object.keys(files).length) {
+        onBatchSettled?.();
+        return await this._postEntries(entries, files, signal);
+      }
+      const pending = batch.add(entries);
+      onBatchSettled?.();
+      return await pending;
+    }
+    async _postEntries(entries, files, signal) {
+      const formData = new FormData;
+      formData.append("objects", JSON.stringify(entries));
+      Object.entries(files).forEach(([key, value]) => {
+        if (value instanceof FileList) {
+          Array.from(value).forEach((file) => formData.append(key, file));
+        } else if (Array.isArray(value)) {
+          value.forEach((file) => formData.append(key, file));
+        } else {
+          formData.append(key, value);
+        }
+      });
+      return await this.postForm(this._config.attributeUrlPath, formData, {}, true, signal);
+    }
+    _extractFiles(obj, { preserveEmptyObjects = false } = {}) {
+      const files = {};
+      const data = {};
+      const isFileValue = (value) => value instanceof File || value instanceof Blob || value instanceof FileList;
+      const extractArrayItem = (item) => {
+        if (typeof item === "function")
+          return;
+        if (item instanceof Date)
+          return item.toISOString();
+        if (Array.isArray(item))
+          return item.map(extractArrayItem);
+        if (item && typeof item === "object") {
+          return this._extractFiles(item, { preserveEmptyObjects }).data;
+        }
+        return item;
+      };
+      const extractFromValue = (value, key) => {
+        if (typeof value === "function") {
+          return;
+        }
+        if (value instanceof Date) {
+          return value.toISOString();
+        }
+        if (isFileValue(value)) {
+          files[key] = value;
+          return;
+        }
+        if (Array.isArray(value)) {
+          const hasFiles = value.some((item) => item instanceof File || item instanceof Blob);
+          if (!hasFiles) {
+            return preserveEmptyObjects ? value.map(extractArrayItem) : value;
+          }
+          files[key] = value.filter((item) => item instanceof File || item instanceof Blob);
+          const nonFiles = value.filter((item) => !(item instanceof File || item instanceof Blob));
+          return nonFiles.length > 0 ? nonFiles : undefined;
+        }
+        if (value && typeof value === "object") {
+          const nested = this._extractFiles(value, { preserveEmptyObjects });
+          const hadNestedFiles = Object.keys(nested.files).length > 0;
+          Object.entries(nested.files).forEach(([nestedKey, fileValue]) => {
+            files[`${key}.${nestedKey}`] = fileValue;
+          });
+          if (Object.keys(nested.data).length > 0) {
+            return nested.data;
+          }
+          return preserveEmptyObjects && !hadNestedFiles ? {} : undefined;
+        }
+        return value;
+      };
+      Object.entries(obj || {}).forEach(([key, value]) => {
+        const wrapped = value && typeof value === "object" ? value.value : undefined;
+        if (isFileValue(wrapped)) {
+          files[key] = wrapped;
+          return;
+        }
+        const extracted = extractFromValue(value, key);
+        if (extracted !== undefined) {
+          data[key] = extracted;
+        }
+      });
+      return { files, data };
+    }
+    _childSubmissionFileKey(path, fieldKey, rowKey) {
+      return rowKey === undefined ? `child_submissions.${path}.${fieldKey}` : `child_submissions.${path}.forms.${rowKey}.${fieldKey}`;
+    }
+    _extractChildSubmissionFiles(childSubmissions) {
+      const files = {};
+      const data = {};
+      Object.entries(childSubmissions).forEach(([path, submission]) => {
+        const extracted = this._extractFiles(serializeValue(submission.updates || {}));
+        Object.entries(extracted.files).forEach(([fieldKey, fileValue]) => {
+          files[this._childSubmissionFileKey(path, fieldKey)] = fileValue;
+        });
+        const extractedSubmission = {
+          policy_token: submission.policy_token,
+          updates: extracted.data
+        };
+        if (submission.forms) {
+          const forms = {};
+          Object.entries(submission.forms).forEach(([rowKey, row]) => {
+            const rowExtracted = this._extractFiles(serializeValue(row.updates || {}));
+            Object.entries(rowExtracted.files).forEach(([fieldKey, fileValue]) => {
+              files[this._childSubmissionFileKey(path, fieldKey, rowKey)] = fileValue;
+            });
+            forms[rowKey] = {
+              policy_token: row.policy_token,
+              updates: rowExtracted.data
+            };
+          });
+          extractedSubmission.forms = forms;
+        }
+        data[path] = extractedSubmission;
+      });
+      return { files, data };
+    }
+    async _buildRequestError(response) {
+      const body = await response.text();
+      let payload = null;
+      try {
+        payload = JSON.parse(body);
+      } catch (_) {}
+      const errorData = payload?.result?.error || payload?.error;
+      return new GlueHttpError({
+        message: errorData?.message || body,
+        status: response.status,
+        code: errorData?.code,
+        payload: errorData || null,
+        responseBody: body
+      });
+    }
+  }
+  var http_default = GlueHttp;
 
   // client_js/src/htmlRenderer.ts
   function htmlToFragment(html) {
@@ -4349,91 +5175,98 @@ ${expression ? 'Expression: "' + expression + `"
   }
   var htmlRenderer_default = HtmlRenderer;
 
-  // client_js/src/view.ts
-  function toQueryString(data) {
-    const params = new URLSearchParams;
-    Object.entries(data).forEach(([key, value]) => {
-      const values = Array.isArray(value) ? value : [value];
-      values.forEach((item) => params.append(key, item !== null && typeof item === "object" ? JSON.stringify(item) : String(item)));
-    });
-    return params;
-  }
-
-  class GlueView extends htmlRenderer_default() {
-    constructor(http, url, sharedPayload = {}) {
-      super();
-      this.http = http;
-      const resolved = new URL(url, window.location.origin);
-      this.url = `${resolved.pathname}${resolved.search}`;
-      this.sharedPayload = sharedPayload;
-    }
-    async get(payload = {}) {
-      return await this._fetchView(payload, "GET");
-    }
-    async post(payload = {}) {
-      return await this._fetchView(payload, "POST");
-    }
-    async _getHtml(payload = {}) {
-      return this.post(payload);
-    }
-    async _fetchView(payload = {}, method = "POST") {
-      const data = { ...this.sharedPayload, ...payload };
-      const headers = { Accept: this.http._config.glueViewMediaType };
-      let response;
-      if (method === "GET") {
-        const target = new URL(this.url, window.location.origin);
-        toQueryString(data).forEach((value, key) => target.searchParams.append(key, value));
-        response = await this.http.sendRequest(`${target.pathname}${target.search}`, { method: "GET", headers });
-      } else {
-        response = await this.http.sendRequest(this.url, {
-          method: "POST",
-          headers,
-          contentType: "application/json",
-          csrfProtected: true,
-          body: JSON.stringify(data)
-        });
-      }
-      if (response.data?.is_glue_template_response !== true)
-        return null;
-      return htmlResultFromResponse(response.data, globalThis.Glue).html;
-    }
-  }
-  var view_default = GlueView;
-
-  // client_js/src/policy.ts
-  class GluePolicy {
-    static fromSignedPolicyToken(token) {
-      if (typeof token !== "string") {
-        throw new TypeError("Glue policy token must be a string.");
-      }
-      const encodedPayload = token.split(":", 1)[0];
-      if (!encodedPayload || encodedPayload.startsWith(".")) {
-        throw new Error("Glue policy token must contain uncompressed Django signed JSON.");
-      }
-      const base64 = encodedPayload.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(encodedPayload.length / 4) * 4, "=");
-      const binary = atob(base64);
-      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
-      const payload = JSON.parse(new TextDecoder().decode(bytes));
-      return this._fromDecodedPayload(payload, token);
-    }
-    static _fromDecodedPayload(payload, token = payload.token) {
-      const attributes = (payload.attributes || []).map((attribute) => {
-        if (typeof attribute !== "object" || attribute === null) {
-          return attribute;
-        }
-        return this._fromDecodedPayload(attribute);
-      });
-      return new this({ ...payload, attributes, token });
-    }
-    constructor(data) {
-      Object.assign(this, data);
-    }
-  }
-  var policy_default = GluePolicy;
-
   // client_js/src/proxies/base.ts
+  function resolveIncludeChanges(options = {}, defaultValue) {
+    if (options.submit !== undefined && typeof console !== "undefined" && typeof console.warn === "function") {
+      console.warn('[django-glue] The "submit" option is deprecated; use "includeChanges" instead.');
+    }
+    return options.includeChanges ?? options.submit ?? defaultValue;
+  }
   function isEventReceiver(proxy) {
     return typeof proxy?._reactionsTo === "function";
+  }
+  function collectCallingSegments(record, prefix) {
+    const keys = new Set;
+    if (!prefix)
+      keys.add("$refresh");
+    const dotPrefix = prefix ? `${prefix}.` : "";
+    for (const path of Object.keys(record.staticData?.callables || {})) {
+      if (dotPrefix && !path.startsWith(dotPrefix))
+        continue;
+      const rest = dotPrefix ? path.slice(dotPrefix.length) : path;
+      if (rest)
+        keys.add(rest.split(".")[0]);
+    }
+    for (const path of Object.keys(record.loadingState.attributes || {})) {
+      if ((record.loadingState.attributes[path] || 0) <= 0)
+        continue;
+      if (dotPrefix && !path.startsWith(dotPrefix))
+        continue;
+      const rest = dotPrefix ? path.slice(dotPrefix.length) : path;
+      if (rest)
+        keys.add(rest.split(".")[0]);
+    }
+    return [...keys];
+  }
+  function createCallingProxy(record, prefix = "", cache = new Map) {
+    const target = Object.defineProperty({}, "__v_skip", {
+      value: true,
+      enumerable: false,
+      configurable: true
+    });
+    const resolveMember = (prop) => {
+      const callables = record.staticData?.callables || {};
+      const fullPath = prefix ? `${prefix}.${prop}` : prop;
+      const childPrefix = `${fullPath}.`;
+      const hasNestedCallable = Object.keys(callables).some((path) => path.startsWith(childPrefix)) || Object.keys(record.loadingState.attributes || {}).some((path) => path.startsWith(childPrefix) && (record.loadingState.attributes[path] || 0) > 0);
+      if (hasNestedCallable) {
+        let nested = cache.get(fullPath);
+        if (!nested) {
+          nested = createCallingProxy(record, fullPath, cache);
+          cache.set(fullPath, nested);
+        }
+        return nested;
+      }
+      return record.isCalling(fullPath);
+    };
+    return new Proxy(target, {
+      get(innerTarget, prop, receiver) {
+        if (typeof prop !== "string" || prop.startsWith("__v_")) {
+          return Reflect.get(innerTarget, prop, receiver);
+        }
+        const callables = record.staticData?.callables || {};
+        const fullPath = prefix ? `${prefix}.${prop}` : prop;
+        const hasCallable = Object.prototype.hasOwnProperty.call(callables, fullPath);
+        if (prop === "then" && !hasCallable) {
+          return;
+        }
+        if (prop in Object.prototype && !hasCallable) {
+          return Reflect.get(innerTarget, prop, receiver);
+        }
+        return resolveMember(prop);
+      },
+      has(_innerTarget, prop) {
+        if (typeof prop !== "string")
+          return false;
+        return collectCallingSegments(record, prefix).includes(prop);
+      },
+      ownKeys() {
+        return collectCallingSegments(record, prefix);
+      },
+      getOwnPropertyDescriptor(innerTarget, prop) {
+        if (typeof prop !== "string" || prop.startsWith("__v_")) {
+          return Reflect.getOwnPropertyDescriptor(innerTarget, prop);
+        }
+        if (!collectCallingSegments(record, prefix).includes(prop)) {
+          return;
+        }
+        return {
+          enumerable: true,
+          configurable: true,
+          value: resolveMember(prop)
+        };
+      }
+    });
   }
 
   class BaseGlueProxy {
@@ -4442,11 +5275,21 @@ ${expression ? 'Expression: "' + expression + `"
         _http: { value: http, enumerable: false, configurable: true },
         _record: { value: record, enumerable: false, configurable: true },
         _registry: { value: registry, enumerable: false, configurable: true },
-        _client: { value: client, enumerable: false, configurable: true }
+        _client: { value: client, enumerable: false, configurable: true },
+        _calling: { value: createCallingProxy(record), enumerable: false, configurable: true },
+        _pollers: { value: new Set, enumerable: false, configurable: true },
+        _messageHandlers: {
+          value: new subscribers_default("onMessage"),
+          enumerable: false,
+          configurable: true
+        },
+        _errorHandlers: {
+          value: new subscribers_default("onError"),
+          enumerable: false,
+          configurable: true
+        }
       });
       this._eventListeners = new Map;
-      this._onMessage = null;
-      this._onError = null;
       this._receiverAnswers = null;
       Object.defineProperty(this, "_owner", {
         value: owner,
@@ -4463,6 +5306,15 @@ ${expression ? 'Expression: "' + expression + `"
     }
     get $owner() {
       return this._owner;
+    }
+    get $loading() {
+      return this._record.isLoading;
+    }
+    get $calling() {
+      return this._calling;
+    }
+    $poll(intervalMs, options = {}) {
+      return createPoller(this, intervalMs, options);
     }
     _requireDeclaredEvent(name) {
       if (!(this._record.staticData?.events || []).includes(name)) {
@@ -4483,23 +5335,52 @@ ${expression ? 'Expression: "' + expression + `"
     }
     _onDispose() {
       this._eventListeners.clear();
+      this._messageHandlers.clear();
+      this._errorHandlers.clear();
+      [...this._pollers].forEach((stop) => stop());
+      this._pollers.clear();
     }
-    async $refresh({ submit = false } = {}) {
-      await this._callAttribute(null, {}, { submit });
+    async $refresh(options = {}) {
+      const includeChanges = resolveIncludeChanges(options, false);
+      await this._callAttribute(null, {}, { includeChanges, silent: options.silent });
       return this;
     }
     async _callAttribute(attribute, kwargs = {}, options = {}) {
       const attributeRequest = { attribute, kwargs };
+      const silent = options.silent ?? (this._client?._silentDepth || 0) > 0;
+      let batch = options.batch ?? null;
+      let releaseReservation;
+      if (!batch && !options.answered && this._client?._activeBatch?.isOpen && this._record.queued === 0) {
+        const activeBatch = this._client._activeBatch.reserve();
+        batch = activeBatch;
+        let settled = false;
+        releaseReservation = () => {
+          if (settled)
+            return;
+          settled = true;
+          activeBatch.settleReservation();
+        };
+      }
+      this._record.beginCall(attribute, silent);
+      this._client?._beginCall(silent);
       return this._record.enqueue(async () => {
         try {
-          const { result, discarded } = await this._attempt(attribute, kwargs, options);
+          const { result, discarded } = await this._attempt(attribute, kwargs, {
+            ...options,
+            silent,
+            batch,
+            onBatchSettled: releaseReservation
+          });
           if (discarded)
             return;
           return result;
         } catch (error2) {
-          const errorHandler = this._onError || globalThis.Glue?._onError;
-          errorHandler?.({ error: error2, attribute, attributeRequest, proxy: this });
+          this._dispatchError({ error: error2, attribute, attributeRequest, proxy: this });
           throw error2;
+        } finally {
+          releaseReservation?.();
+          this._record.endCall(attribute, silent);
+          this._client?._endCall(silent);
         }
       });
     }
@@ -4529,12 +5410,14 @@ ${expression ? 'Expression: "' + expression + `"
           error2.owner = this._ownerReference();
           throw error2;
         }
-        return await this._singleCall(attribute, kwargs, options);
+        return await this._singleCall(attribute, kwargs, { ...options, batch: null, onBatchSettled: undefined });
       }
     }
-    async _singleCall(attribute, kwargs, { submit = true, companions = [], batch = null, answered = null } = {}) {
+    async _singleCall(attribute, kwargs, options = {}) {
+      const { companions = [], batch = null, onBatchSettled, answered = null } = options;
+      const includeChanges = resolveIncludeChanges(options, true);
       const requestCapture = answered?.capture ?? this._record.captureRequest();
-      if (!submit && !answered)
+      if (!includeChanges && !answered)
         requestCapture.updates = {};
       const companionCaptures = companions.map((record) => {
         const capture = record.captureRequest();
@@ -4545,8 +5428,10 @@ ${expression ? 'Expression: "' + expression + `"
       const receivers = answered || answer || attribute === null || batch ? [] : this._eventReceivers(companions);
       let data;
       if (answered) {
+        onBatchSettled?.();
         data = answered.data;
       } else if (answer) {
+        onBatchSettled?.();
         data = { objects: [answer] };
       } else {
         const controller = companions.length ? null : new AbortController;
@@ -4561,6 +5446,7 @@ ${expression ? 'Expression: "' + expression + `"
             companions,
             signal: controller?.signal ?? null,
             batch,
+            onBatchSettled,
             receivers: receivers.map((receiver) => receiver.request),
             ...this._requestFields(attribute)
           });
@@ -4605,6 +5491,11 @@ ${expression ? 'Expression: "' + expression + `"
         this._client.loadObjects(introduced);
       } else {
         introduced.forEach((entry) => this._registry.introduce(entry));
+        introduced.forEach((entry) => {
+          const record = this._registry.getRecord(entry.address);
+          if (record)
+            this._registry.refresh(record);
+        });
       }
       companionCaptures.forEach(({ record, capture }) => {
         const entry = objects.find((candidate) => candidate?.address === record.address);
@@ -4748,12 +5639,29 @@ ${expression ? 'Expression: "' + expression + `"
       this._registry?.refresh(this._record);
     }
     onMessage(callback) {
-      this._onMessage = callback;
-      return this;
+      return this._messageHandlers.subscribe(callback);
     }
     onError(callback) {
-      this._onError = callback;
-      return this;
+      return this._errorHandlers.subscribe(callback);
+    }
+    _dispatchMessages(messages) {
+      if (this._messageHandlers.emit({ messages, proxy: this })) {
+        return;
+      }
+      if (this._client?._emitMessages) {
+        this._client._emitMessages({ messages, proxy: this });
+      } else {
+        globalThis.Glue?._emitMessages?.({ messages, proxy: this });
+      }
+    }
+    _dispatchError(context) {
+      if (this._errorHandlers.emit(context)) {
+        return true;
+      }
+      if (this._client?._emitError) {
+        return this._client._emitError(context);
+      }
+      return globalThis.Glue?._emitError?.(context) ?? false;
     }
     _processEffects(entry = {}) {
       const effects = entry.effects;
@@ -4763,14 +5671,28 @@ ${expression ? 'Expression: "' + expression + `"
       if (dispose?.length) {
         dispose.forEach((address) => this._registry.dispose(address));
       }
+      const download = effects.download;
+      if (download && typeof window !== "undefined") {
+        if (download.url) {
+          this._http.download(download.url, { filename: download.filename }).catch((error2) => {
+            this._dispatchError({ error: error2, proxy: this });
+          });
+        } else if (typeof download.content_base64 === "string") {
+          try {
+            const blob = this._http.base64ToBlob(download.content_base64, download.content_type);
+            this._http.triggerBlobDownload(blob, download.filename || "download");
+          } catch (error2) {
+            this._dispatchError({ error: error2, proxy: this });
+          }
+        }
+      }
       const redirect = effects.redirect;
       if (redirect?.url && typeof window !== "undefined") {
         window.location.assign(redirect.url);
       }
       const messages = effects.messages;
       if (messages?.length && typeof window !== "undefined") {
-        const handler = this._onMessage || window.Glue?._onMessage;
-        handler?.({ messages, proxy: this });
+        this._dispatchMessages(messages);
       }
       effects.events?.forEach(({ name, detail }) => this._raiseEvent(name, detail));
     }
@@ -4785,11 +5707,9 @@ ${expression ? 'Expression: "' + expression + `"
     _deliverEvent(event) {
       const delivered = { ...event, currentTarget: this };
       const reportError = (error2) => {
-        const handler = this._onError || this._client?._onError;
-        if (handler)
-          handler({ error: error2, event: delivered, proxy: this });
-        else
+        if (!this._dispatchError({ error: error2, event: delivered, proxy: this })) {
           console.error(error2);
+        }
       };
       this._eventListeners.get(event.type)?.forEach((listener) => {
         try {
@@ -4821,6 +5741,406 @@ ${expression ? 'Expression: "' + expression + `"
     }
   }
   var base_default = BaseGlueProxy;
+
+  // client_js/src/polling.ts
+  class GluePollCoordinator {
+    constructor(client) {
+      this._client = client;
+      this._pollers = new Set;
+      this._removeVisibilityListener = null;
+      this._unsubscribeStatus = null;
+      this._destroyed = false;
+    }
+    register(poller) {
+      if (this._destroyed) {
+        poller.stop();
+        return;
+      }
+      this._pollers.add(poller);
+      this._ensureListeners();
+    }
+    unregister(poller) {
+      this._pollers.delete(poller);
+      if (this._pollers.size === 0) {
+        this._detachListeners();
+      }
+    }
+    destroy() {
+      this._destroyed = true;
+      [...this._pollers].forEach((poller) => poller.stop());
+      this._pollers.clear();
+      this._detachListeners();
+    }
+    _ensureListeners() {
+      if (this._removeVisibilityListener === null && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+        const onVisibilityChange = () => this._syncPollers();
+        document.addEventListener("visibilitychange", onVisibilityChange);
+        this._removeVisibilityListener = () => {
+          document.removeEventListener("visibilitychange", onVisibilityChange);
+        };
+      }
+      if (this._unsubscribeStatus === null && this._client.http) {
+        this._unsubscribeStatus = this._client.http.onStatusChange(() => this._syncPollers());
+      }
+    }
+    _detachListeners() {
+      this._removeVisibilityListener?.();
+      this._removeVisibilityListener = null;
+      this._unsubscribeStatus?.();
+      this._unsubscribeStatus = null;
+    }
+    _syncPollers() {
+      if (this._destroyed || this._pollers.size === 0)
+        return;
+      const toResume = [];
+      this._pollers.forEach((poller) => {
+        if (poller.syncPauseState()) {
+          toResume.push(poller);
+        }
+      });
+      if (toResume.length === 1) {
+        toResume[0].runCatchUp();
+      } else if (toResume.length > 1) {
+        this._client.batch(() => Promise.all(toResume.map((poller) => poller.runCatchUp())));
+      }
+    }
+  }
+  function validatePollOptions(intervalMs, maxIntervalMs, jitter) {
+    if (typeof intervalMs !== "number" || !Number.isFinite(intervalMs) || intervalMs <= 0) {
+      throw new RangeError("Glue $poll intervalMs must be a positive finite number.");
+    }
+    if (typeof maxIntervalMs !== "number" || !Number.isFinite(maxIntervalMs) || maxIntervalMs < intervalMs) {
+      throw new RangeError("Glue $poll maxIntervalMs must be a finite number >= intervalMs.");
+    }
+    if (typeof jitter !== "number" || !Number.isFinite(jitter) || jitter < 0 || jitter > 1) {
+      throw new RangeError("Glue $poll jitter must be a finite number between 0 and 1.");
+    }
+  }
+  function computeNextDelay(intervalMs, consecutiveFailures, backoff, maxIntervalMs, jitter) {
+    const baseDelay = backoff && consecutiveFailures > 0 ? Math.min(intervalMs * 2 ** consecutiveFailures, maxIntervalMs) : intervalMs;
+    if (jitter === 0)
+      return baseDelay;
+    const spread = baseDelay * jitter;
+    const offset = (Math.random() * 2 - 1) * spread;
+    return Math.max(0, Math.round(baseDelay + offset));
+  }
+  function isHiddenPauseActive(pauseWhenHidden) {
+    return pauseWhenHidden && typeof document !== "undefined" && document.visibilityState === "hidden";
+  }
+  function isOfflinePauseActive(pauseWhenOffline, client) {
+    return pauseWhenOffline && Boolean(client?.http) && client.http.offline;
+  }
+  function createManagedPoller({
+    client,
+    intervalMs,
+    options = {},
+    execute,
+    isDisposed = () => false,
+    isDisposedError = () => false,
+    onStop,
+    onStart
+  }) {
+    const {
+      when,
+      pauseWhenHidden = true,
+      pauseWhenOffline = true,
+      silent = true,
+      immediate = false,
+      backoff = false,
+      maxIntervalMs = Math.max(intervalMs * 8, 60000),
+      jitter = 0,
+      onError
+    } = options;
+    const includeChanges = resolveIncludeChanges(options, false);
+    validatePollOptions(intervalMs, maxIntervalMs, jitter);
+    if (isDisposed()) {
+      return () => {};
+    }
+    let stopped = false;
+    let inFlight = false;
+    let pendingCatchUp = false;
+    let consecutiveFailures = 0;
+    let timer = null;
+    let removeStandaloneVisibility = null;
+    let unsubscribeStandaloneStatus = null;
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
+    const isPaused = () => isHiddenPauseActive(pauseWhenHidden) || isOfflinePauseActive(pauseWhenOffline, client);
+    const stop = () => {
+      if (stopped)
+        return;
+      stopped = true;
+      clearTimer();
+      client?._pollCoordinator?.unregister(managed);
+      removeStandaloneVisibility?.();
+      removeStandaloneVisibility = null;
+      unsubscribeStandaloneStatus?.();
+      unsubscribeStandaloneStatus = null;
+      onStop?.(stop);
+    };
+    const scheduleNext = () => {
+      if (stopped)
+        return;
+      clearTimer();
+      if (isPaused()) {
+        pendingCatchUp = true;
+        return;
+      }
+      const delay = computeNextDelay(intervalMs, consecutiveFailures, backoff, maxIntervalMs, jitter);
+      timer = setTimeout(() => {
+        timer = null;
+        tick();
+      }, delay);
+    };
+    const tick = async () => {
+      if (stopped || inFlight)
+        return;
+      if (isDisposed()) {
+        stop();
+        return;
+      }
+      if (isPaused()) {
+        pendingCatchUp = true;
+        clearTimer();
+        return;
+      }
+      if (when) {
+        let shouldRun = false;
+        try {
+          shouldRun = Boolean(when());
+        } catch (error2) {
+          consecutiveFailures += 1;
+          try {
+            onError?.(error2);
+          } catch {}
+          scheduleNext();
+          return;
+        }
+        if (!shouldRun) {
+          scheduleNext();
+          return;
+        }
+      }
+      inFlight = true;
+      try {
+        await execute({ includeChanges, silent });
+        consecutiveFailures = 0;
+      } catch (error2) {
+        if (isDisposedError(error2) || isDisposed()) {
+          stop();
+          return;
+        }
+        consecutiveFailures += 1;
+        try {
+          onError?.(error2);
+        } catch {}
+      } finally {
+        inFlight = false;
+        if (!stopped) {
+          if (isDisposed()) {
+            stop();
+          } else {
+            scheduleNext();
+          }
+        }
+      }
+    };
+    const syncPauseState = () => {
+      if (stopped)
+        return false;
+      if (isPaused()) {
+        pendingCatchUp = true;
+        clearTimer();
+        return false;
+      }
+      if (!inFlight && (pendingCatchUp || timer === null)) {
+        pendingCatchUp = false;
+        return true;
+      }
+      return false;
+    };
+    const managed = {
+      stop,
+      syncPauseState,
+      runCatchUp: tick
+    };
+    onStart?.(stop);
+    if (client?._pollCoordinator) {
+      client._pollCoordinator.register(managed);
+    } else {
+      const maybeResumeOrPause = () => {
+        if (syncPauseState()) {
+          tick();
+        }
+      };
+      if (pauseWhenHidden && typeof document !== "undefined" && typeof document.addEventListener === "function") {
+        document.addEventListener("visibilitychange", maybeResumeOrPause);
+        removeStandaloneVisibility = () => document.removeEventListener("visibilitychange", maybeResumeOrPause);
+      }
+      if (pauseWhenOffline && client?.http) {
+        unsubscribeStandaloneStatus = client.http.onStatusChange(() => maybeResumeOrPause());
+      }
+    }
+    if (immediate) {
+      if (isPaused()) {
+        pendingCatchUp = true;
+      } else {
+        tick();
+      }
+    } else {
+      scheduleNext();
+    }
+    return stop;
+  }
+  function createPoller(proxy, intervalMs, options = {}) {
+    const {
+      attribute = null,
+      kwargs = {},
+      run
+    } = options;
+    return createManagedPoller({
+      client: proxy._client,
+      intervalMs,
+      options,
+      isDisposed: () => proxy._record.disposed,
+      isDisposedError: (error2) => proxy._record.disposed || error2 instanceof GlueAddressError && error2.code === "disposed",
+      onStart: (stop) => proxy._pollers.add(stop),
+      onStop: (stop) => proxy._pollers.delete(stop),
+      execute: async ({ includeChanges, silent }) => {
+        if (run) {
+          await run({ silent });
+          return;
+        }
+        if (attribute === null) {
+          await proxy.$refresh({ includeChanges, silent });
+          return;
+        }
+        const resolvedKwargs = typeof kwargs === "function" ? kwargs() : kwargs;
+        await proxy._callAttribute(attribute, resolvedKwargs, { includeChanges, silent });
+      }
+    });
+  }
+  function createClientPoller(client, intervalMs, target, options = {}) {
+    if (typeof target === "function") {
+      return createManagedPoller({
+        client,
+        intervalMs,
+        options,
+        execute: async ({ silent }) => {
+          const outcome = silent ? client._runSilently(() => target({ silent })) : target({ silent });
+          await outcome;
+        }
+      });
+    }
+    if (target !== null && typeof target === "object" && Symbol.iterator in target) {
+      const staticTargets = [...target];
+      for (const item of staticTargets) {
+        if (item != null && typeof item.$refresh !== "function") {
+          throw new TypeError("Glue.poll proxy targets must be Glue proxies or nullish values.");
+        }
+      }
+      const hadTargets = staticTargets.some(Boolean);
+      return createManagedPoller({
+        client,
+        intervalMs,
+        options,
+        isDisposed: () => hadTargets && staticTargets.every((proxy) => !proxy || proxy._record.disposed),
+        execute: async ({ includeChanges, silent }) => {
+          const active = staticTargets.filter((proxy) => Boolean(proxy && !proxy._record.disposed));
+          if (!active.length)
+            return;
+          await client.refreshAll(active, { includeChanges, silent });
+        }
+      });
+    }
+    throw new TypeError("Glue.poll target must be a function or an iterable of Glue proxies.");
+  }
+
+  // client_js/src/view.ts
+  function toQueryString(data) {
+    const params = new URLSearchParams;
+    Object.entries(data).forEach(([key, value]) => {
+      const values = Array.isArray(value) ? value : [value];
+      values.forEach((item) => params.append(key, item !== null && typeof item === "object" ? JSON.stringify(item) : String(item)));
+    });
+    return params;
+  }
+
+  class GlueView extends htmlRenderer_default() {
+    constructor(http, url, sharedPayload = {}) {
+      super();
+      this.http = http;
+      const resolved = new URL(url, window.location.origin);
+      this.url = `${resolved.pathname}${resolved.search}`;
+      this.sharedPayload = sharedPayload;
+    }
+    async get(payload = {}) {
+      return await this._fetchView(payload, "GET");
+    }
+    async post(payload = {}) {
+      return await this._fetchView(payload, "POST");
+    }
+    async _getHtml(payload = {}) {
+      return this.post(payload);
+    }
+    async _fetchView(payload = {}, method = "POST") {
+      const data = { ...this.sharedPayload, ...payload };
+      const headers = { Accept: this.http._config.glueViewMediaType };
+      let response;
+      if (method === "GET") {
+        const target = new URL(this.url, window.location.origin);
+        toQueryString(data).forEach((value, key) => target.searchParams.append(key, value));
+        response = await this.http.sendRequest(`${target.pathname}${target.search}`, { method: "GET", headers });
+      } else {
+        response = await this.http.sendRequest(this.url, {
+          method: "POST",
+          headers,
+          contentType: "application/json",
+          csrfProtected: true,
+          body: JSON.stringify(data)
+        });
+      }
+      if (response.data?.is_glue_template_response !== true)
+        return null;
+      return htmlResultFromResponse(response.data, globalThis.Glue).html;
+    }
+  }
+  var view_default = GlueView;
+
+  // client_js/src/policy.ts
+  class GluePolicy {
+    static fromSignedPolicyToken(token) {
+      if (typeof token !== "string") {
+        throw new TypeError("Glue policy token must be a string.");
+      }
+      const encodedPayload = token.split(":", 1)[0];
+      if (!encodedPayload || encodedPayload.startsWith(".")) {
+        throw new Error("Glue policy token must contain uncompressed Django signed JSON.");
+      }
+      const base64 = encodedPayload.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(encodedPayload.length / 4) * 4, "=");
+      const binary = atob(base64);
+      const bytes = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+      const payload = JSON.parse(new TextDecoder().decode(bytes));
+      return this._fromDecodedPayload(payload, token);
+    }
+    static _fromDecodedPayload(payload, token = payload.token) {
+      const attributes = (payload.attributes || []).map((attribute) => {
+        if (typeof attribute !== "object" || attribute === null) {
+          return attribute;
+        }
+        return this._fromDecodedPayload(attribute);
+      });
+      return new this({ ...payload, attributes, token });
+    }
+    constructor(data) {
+      Object.assign(this, data);
+    }
+  }
+  var policy_default = GluePolicy;
 
   // client_js/src/proxies/sequence.ts
   class GlueSequenceProxy extends base_default {
@@ -5142,6 +6462,14 @@ ${expression ? 'Expression: "' + expression + `"
 
   // client_js/src/proxies/component.ts
   class GlueComponentProxy extends htmlRenderer_default(base_default) {
+    constructor(options) {
+      super(options);
+      Object.defineProperty(this, "_renderListeners", {
+        value: new Set,
+        enumerable: false,
+        configurable: true
+      });
+    }
     get $fields() {
       return this._valueAttributes || {};
     }
@@ -5159,6 +6487,9 @@ ${expression ? 'Expression: "' + expression + `"
       const root = this.$el;
       if (root) {
         fields.mounted = [...root.querySelectorAll("[data-glue-address]")].map((element) => element.getAttribute("data-glue-address"));
+        if (attribute !== "render" && this._record.lastHtmlHash) {
+          fields.htmlHash = this._record.lastHtmlHash;
+        }
       }
       const slots = this._record.staticData?.children || {};
       const submissions = {};
@@ -5191,14 +6522,58 @@ ${expression ? 'Expression: "' + expression + `"
       const staticData = this._record.staticData || {};
       const reacting = new Set([
         ...staticData.rerender_on || [],
+        ...staticData.page_listeners || [],
         ...fromDescendant ? staticData.listeners || [] : []
       ]);
       return events.filter(({ event }) => reacting.has(event));
+    }
+    $onRender(callback) {
+      if (typeof callback !== "function") {
+        throw new TypeError("Glue $onRender listener must be a function.");
+      }
+      this._renderListeners.add(callback);
+      return () => this._renderListeners.delete(callback);
+    }
+    _onDispose() {
+      super._onDispose();
+      this._renderListeners.clear();
+    }
+    _notifyRendered() {
+      const element = this.$el;
+      if (!element)
+        return;
+      const context = { element, proxy: this };
+      const reportError = (error2) => {
+        if (!this._dispatchError({ error: error2, proxy: this })) {
+          console.error(error2);
+        }
+      };
+      for (const listener of [...this._renderListeners]) {
+        try {
+          Promise.resolve(listener(context)).catch(reportError);
+        } catch (error2) {
+          reportError(error2);
+        }
+      }
+      if (typeof CustomEvent !== "undefined") {
+        const detail = {
+          $address: this._record.address,
+          proxy: this,
+          element
+        };
+        const domEvent = new CustomEvent("glue:rendered", { detail, bubbles: false });
+        domEvent.source = this;
+        element.dispatchEvent(domEvent);
+      }
     }
     async _applyResponse(target, result) {
       await Promise.allSettled(this._deliverEvents(target));
       if (target.html !== undefined && this.$el && htmlToFragment(target.html).firstElementChild?.getAttribute("data-glue-address") === this._record.address) {
         await result.renderOuterHtml(this.$el);
+        if (target.html_hash !== undefined) {
+          this._record.lastHtmlHash = target.html_hash;
+        }
+        this._notifyRendered();
       }
     }
   }
@@ -5320,6 +6695,8 @@ ${expression ? 'Expression: "' + expression + `"
       this.disposed = false;
       this.boundChildren = {};
       this.displacedChildren = null;
+      this.reactiveChildren = reactive3({ ...this.policy.children });
+      this.lastHtmlHash = null;
       this.proxy = null;
       this._queue = Promise.resolve();
       this.queued = 0;
@@ -5327,7 +6704,36 @@ ${expression ? 'Expression: "' + expression + `"
       this._suppressMutations = false;
       this.reactiveValues = reactive3({});
       this._replaceReactive(this.canonical);
+      this.loadingState = reactive3({ active: 0, attributes: {} });
       this.answers = new Map(Object.entries(answers));
+    }
+    get isLoading() {
+      return this.loadingState.active > 0;
+    }
+    isCalling(attribute) {
+      if (attribute === undefined)
+        return this.isLoading;
+      const key = attribute === null ? "$refresh" : attribute;
+      return (this.loadingState.attributes[key] || 0) > 0;
+    }
+    beginCall(attribute, silent = false) {
+      if (silent)
+        return;
+      const key = attribute === null ? "$refresh" : attribute;
+      this.loadingState.active += 1;
+      this.loadingState.attributes[key] = (this.loadingState.attributes[key] || 0) + 1;
+    }
+    endCall(attribute, silent = false) {
+      if (silent)
+        return;
+      const key = attribute === null ? "$refresh" : attribute;
+      this.loadingState.active = Math.max(0, this.loadingState.active - 1);
+      const nextCount = (this.loadingState.attributes[key] || 0) - 1;
+      if (nextCount > 0) {
+        this.loadingState.attributes[key] = nextCount;
+      } else {
+        delete this.loadingState.attributes[key];
+      }
     }
     takeAnswer(attribute) {
       const answer = this.answers.get(attribute);
@@ -5341,6 +6747,10 @@ ${expression ? 'Expression: "' + expression + `"
       this._queue = Promise.resolve();
       this.inFlightController?.abort();
       this.inFlightController = null;
+      this.loadingState.active = 0;
+      Object.keys(this.loadingState.attributes).forEach((key) => {
+        delete this.loadingState.attributes[key];
+      });
     }
     attachProxy(proxy) {
       this.proxy = proxy;
@@ -5426,6 +6836,19 @@ ${expression ? 'Expression: "' + expression + `"
       this.policyToken = policyToken;
       this.policy = policy;
       this.stale = false;
+      this._syncReactiveChildren(policy.children || {});
+    }
+    _syncReactiveChildren(children) {
+      Object.keys(this.reactiveChildren).forEach((path) => {
+        if (!Object.prototype.hasOwnProperty.call(children, path)) {
+          delete this.reactiveChildren[path];
+        }
+      });
+      Object.entries(children).forEach(([path, address]) => {
+        if (this.reactiveChildren[path] !== address) {
+          this.reactiveChildren[path] = address;
+        }
+      });
     }
     _applyAuthoritative(expected, authoritative, requestCapture) {
       const paths = new Set([
@@ -5611,6 +7034,21 @@ ${expression ? 'Expression: "' + expression + `"
   var manyChoice_default = GlueManyChoiceAttribute;
 
   // client_js/src/proxies/attributes/relation.ts
+  function mergeChoiceList(current, incoming) {
+    const merged = [...current];
+    incoming.forEach((choice) => {
+      if (!choice || typeof choice !== "object")
+        return;
+      const existing = merged.find((item) => item.value === choice.value);
+      if (existing) {
+        Object.assign(existing, choice);
+      } else {
+        merged.push(choice);
+      }
+    });
+    return merged;
+  }
+
   class GlueRelationAttribute extends choice_default {
     static loadingCache = new Map;
     get choices() {
@@ -5628,6 +7066,8 @@ ${expression ? 'Expression: "' + expression + `"
     overrideChoices(choices) {
       this._choices = Array.isArray(choices) ? choices : [];
       this._choicesOverridden = true;
+      this._hasMoreChoices = false;
+      this._isLoadingMoreChoices = false;
       return this._choices;
     }
     clearChoicesOverride() {
@@ -5661,12 +7101,37 @@ ${expression ? 'Expression: "' + expression + `"
     get isSearchingChoices() {
       return Boolean(this._searchPromise);
     }
+    get hasMoreChoices() {
+      if (this._searchQuery) {
+        return Boolean(this._searchHasMoreChoices);
+      }
+      if (this._choicesOverridden) {
+        return false;
+      }
+      return Boolean(this._hasMoreChoices);
+    }
+    get isLoadingMoreChoices() {
+      if (this._searchQuery) {
+        return Boolean(this._searchLoadMorePromise);
+      }
+      if (this._choicesOverridden) {
+        return false;
+      }
+      return Boolean(this._isLoadingMoreChoices);
+    }
     ensureChoices() {
       const cacheKey = this._getChoicesCacheKey();
       const cache = this._getOrCreateCache(cacheKey);
       cache.fields.add(this);
       if (this._choices !== cache.choices) {
-        this.choices = cache.choices;
+        this._choices = cache.choices;
+      }
+      if (Boolean(this._hasMoreChoices) !== cache.hasMore) {
+        this._hasMoreChoices = cache.hasMore;
+      }
+      const loadingMore = Boolean(cache.loadMorePromise);
+      if (Boolean(this._isLoadingMoreChoices) !== loadingMore) {
+        this._isLoadingMoreChoices = loadingMore;
       }
       if (cache.loaded) {
         return cache.promise || Promise.resolve(this._choices || []);
@@ -5691,20 +7156,26 @@ ${expression ? 'Expression: "' + expression + `"
         return Promise.resolve(this._choices || []);
       }
       const generation = ++cache.generation;
+      if (replace && cache.loadMorePromise) {
+        cache.loadMorePromise = null;
+        this._syncCacheFields(cache);
+      }
       const request = this.owner.foreign_key_choices({
         field_name: this.choice_field || this.name
       }).then((result) => {
         if (cache.generation !== generation) {
           return this._choices || [];
         }
-        const { results = [] } = result || {};
+        const { results = [], has_more = false } = result || {};
         const normalized = Array.isArray(results) ? results : [];
+        cache.offset = normalized.length;
+        cache.hasMore = Boolean(has_more) && normalized.length > 0;
+        cache.loaded = true;
         if (replace) {
           this._replaceChoices(normalized);
         } else {
           this._mergeChoices(normalized);
         }
-        cache.loaded = true;
         return this._choices || [];
       }).finally(() => {
         if (cache.promise === request) {
@@ -5712,6 +7183,49 @@ ${expression ? 'Expression: "' + expression + `"
         }
       });
       cache.promise = request;
+      return request;
+    }
+    loadMoreChoices() {
+      if (this._searchQuery) {
+        return this._loadMoreSearchChoices();
+      }
+      if (typeof this.owner.foreign_key_choices !== "function" || this._choicesOverridden) {
+        return Promise.resolve(this._choices || []);
+      }
+      const cache = this._getOrCreateCache(this._getChoicesCacheKey());
+      cache.fields.add(this);
+      if (!cache.loaded) {
+        return cache.promise || this.ensureChoices();
+      }
+      if (cache.loadMorePromise) {
+        return cache.loadMorePromise;
+      }
+      if (!cache.hasMore) {
+        return Promise.resolve(this._choices || []);
+      }
+      const generation = cache.generation;
+      const requestOffset = cache.offset;
+      const request = this.owner.foreign_key_choices({
+        field_name: this.choice_field || this.name,
+        offset: requestOffset
+      }).then((result) => {
+        if (cache.generation !== generation) {
+          return this._choices || [];
+        }
+        const { results = [], has_more = false } = result || {};
+        const normalized = Array.isArray(results) ? results : [];
+        cache.offset = requestOffset + normalized.length;
+        cache.hasMore = Boolean(has_more) && normalized.length > 0;
+        this._mergeChoices(normalized);
+        return this._choices || [];
+      }).finally(() => {
+        if (cache.loadMorePromise === request) {
+          cache.loadMorePromise = null;
+          this._syncCacheFields(cache);
+        }
+      });
+      cache.loadMorePromise = request;
+      this._syncCacheFields(cache);
       return request;
     }
     async searchChoices(query) {
@@ -5722,6 +7236,9 @@ ${expression ? 'Expression: "' + expression + `"
       this._searchGeneration = (this._searchGeneration || 0) + 1;
       const searchGeneration = this._searchGeneration;
       this._searchQuery = query;
+      this._searchOffset = 0;
+      this._searchHasMoreChoices = false;
+      this._searchLoadMorePromise = null;
       const searchPromise = this.owner.foreign_key_choices({
         field_name: this.choice_field || this.name,
         search: query
@@ -5729,8 +7246,11 @@ ${expression ? 'Expression: "' + expression + `"
         if (searchGeneration !== this._searchGeneration || query !== this._searchQuery) {
           return this._searchChoices || [];
         }
-        const { results = [] } = result || {};
-        this._searchChoices = Array.isArray(results) ? results : [];
+        const { results = [], has_more = false } = result || {};
+        const normalized = Array.isArray(results) ? results : [];
+        this._searchChoices = normalized;
+        this._searchOffset = normalized.length;
+        this._searchHasMoreChoices = Boolean(has_more) && normalized.length > 0;
         return this._searchChoices;
       }).finally(() => {
         if (this._searchPromise === searchPromise) {
@@ -5740,12 +7260,53 @@ ${expression ? 'Expression: "' + expression + `"
       this._searchPromise = searchPromise;
       return searchPromise;
     }
+    _loadMoreSearchChoices() {
+      if (typeof this.owner.foreign_key_choices !== "function") {
+        return Promise.resolve(this._searchChoices || []);
+      }
+      if (this._searchPromise) {
+        return this._searchPromise;
+      }
+      if (this._searchLoadMorePromise) {
+        return this._searchLoadMorePromise;
+      }
+      if (!this._searchHasMoreChoices || !this._searchQuery) {
+        return Promise.resolve(this._searchChoices || []);
+      }
+      const searchGeneration = this._searchGeneration;
+      const query = this._searchQuery;
+      const requestOffset = this._searchOffset || 0;
+      const request = this.owner.foreign_key_choices({
+        field_name: this.choice_field || this.name,
+        search: query,
+        offset: requestOffset
+      }).then((result) => {
+        if (searchGeneration !== this._searchGeneration || query !== this._searchQuery) {
+          return this.choices;
+        }
+        const { results = [], has_more = false } = result || {};
+        const normalized = Array.isArray(results) ? results : [];
+        this._searchChoices = mergeChoiceList(this._searchChoices || [], normalized);
+        this._searchOffset = requestOffset + normalized.length;
+        this._searchHasMoreChoices = Boolean(has_more) && normalized.length > 0;
+        return this._searchChoices;
+      }).finally(() => {
+        if (this._searchLoadMorePromise === request) {
+          this._searchLoadMorePromise = null;
+        }
+      });
+      this._searchLoadMorePromise = request;
+      return request;
+    }
     clearSearch() {
       this._rememberSelectedChoice();
       this._searchGeneration = (this._searchGeneration || 0) + 1;
       this._searchQuery = "";
       this._searchPromise = null;
+      this._searchLoadMorePromise = null;
       this._searchChoices = null;
+      this._searchOffset = 0;
+      this._searchHasMoreChoices = false;
       return this.choices;
     }
     _rememberSelectedChoice() {
@@ -5769,7 +7330,10 @@ ${expression ? 'Expression: "' + expression + `"
           loaded: false,
           generation: 0,
           promise: null,
+          loadMorePromise: null,
           choices: [],
+          offset: 0,
+          hasMore: false,
           fields: new Set
         };
         GlueRelationAttribute.loadingCache.set(cacheKey, cache);
@@ -5777,27 +7341,18 @@ ${expression ? 'Expression: "' + expression + `"
       return cache;
     }
     _syncCacheFields(cache) {
+      const loadingMore = Boolean(cache.loadMorePromise);
       for (const field of cache.fields) {
         if (!field._choicesOverridden) {
-          field.choices = cache.choices;
+          field._choices = cache.choices;
+          field._hasMoreChoices = cache.hasMore;
+          field._isLoadingMoreChoices = loadingMore;
         }
       }
     }
     _mergeChoices(newChoices) {
       const cache = this._getOrCreateCache(this._getChoicesCacheKey());
-      const current = cache.choices;
-      const merged = [...current];
-      newChoices.forEach((choice) => {
-        if (!choice || typeof choice !== "object")
-          return;
-        const existing = merged.find((item) => item.value === choice.value);
-        if (existing) {
-          Object.assign(existing, choice);
-        } else {
-          merged.push(choice);
-        }
-      });
-      cache.choices = merged;
+      cache.choices = mergeChoiceList(cache.choices, newChoices);
       this._syncCacheFields(cache);
     }
     _replaceChoices(newChoices) {
@@ -6052,7 +7607,7 @@ ${expression ? 'Expression: "' + expression + `"
         }
         definePath(record.proxy, path, {
           get: () => {
-            const childAddress = record.policy.children?.[path];
+            const childAddress = record.reactiveChildren[path];
             if (!childAddress)
               return null;
             const child = this.registry.getProxy(childAddress);
@@ -6138,7 +7693,7 @@ ${expression ? 'Expression: "' + expression + `"
       while (index < doomed.length) {
         const current = doomed[index];
         this.records.forEach((candidate) => {
-          const isChild = candidate.owner?.address === current || isOwnedBy(candidate.address, current);
+          const isChild = candidate.owner ? candidate.owner.address === current : isOwnedBy(candidate.address, current);
           if (isChild && !doomed.includes(candidate.address)) {
             doomed.push(candidate.address);
           }
@@ -6194,17 +7749,33 @@ ${expression ? 'Expression: "' + expression + `"
   var responseDispatcher_default = GlueResponseDispatcher;
 
   // client_js/src/client.ts
+  var GLUE_ERRORS = Object.freeze({
+    GlueHttpError,
+    GlueAddressError,
+    GlueProxyError,
+    GlueAlpineError,
+    GlueTransportError,
+    GlueNetworkError,
+    GlueTimeoutError,
+    isGlueTransportError
+  });
+
   class GlueClient {
     constructor(context = {}) {
-      this._onMessage = null;
-      this._onError = null;
+      this._messageHandlers = new subscribers_default("onMessage");
+      this._errorHandlers = new subscribers_default("onError");
       this._directNamespaces = new Set;
       this._publicAddresses = new Map;
+      this._loadingState = reactive3({ active: 0 });
+      this._silentDepth = 0;
+      this._activeBatch = null;
       this.config = new config_default({
         ...context.config || {},
         urls: context.urls || {}
       });
       this.http = new http_default(this.config);
+      this._pollCoordinator = new GluePollCoordinator(this);
+      this.errors = GLUE_ERRORS;
       const materializer = new attributeMaterializer_default;
       this._registry = new addressRegistry_default({
         client: this,
@@ -6216,13 +7787,87 @@ ${expression ? 'Expression: "' + expression + `"
       this.loadObjects(context.objects || []);
       this._registerComponentsWhenParsed();
     }
+    get _onMessage() {
+      return this._messageHandlers.first;
+    }
+    get _onError() {
+      return this._errorHandlers.first;
+    }
+    get $loading() {
+      return this._loadingState.active > 0;
+    }
+    get $online() {
+      return this.http.online;
+    }
+    get $offline() {
+      return this.http.offline;
+    }
+    destroy() {
+      this._pollCoordinator.destroy();
+      this.http.destroy();
+    }
+    _beginCall(silent = false) {
+      if (silent)
+        return;
+      this._loadingState.active += 1;
+    }
+    _endCall(silent = false) {
+      if (silent)
+        return;
+      this._loadingState.active = Math.max(0, this._loadingState.active - 1);
+    }
+    _runSilently(callback) {
+      this._silentDepth += 1;
+      try {
+        return callback();
+      } finally {
+        this._silentDepth -= 1;
+      }
+    }
     onMessage(callback) {
-      this._onMessage = callback;
-      return this;
+      return this._messageHandlers.subscribe(callback);
     }
     onError(callback) {
-      this._onError = callback;
-      return this;
+      return this._errorHandlers.subscribe(callback);
+    }
+    _emitMessages(context) {
+      this._messageHandlers.emit(context);
+    }
+    _emitError(context) {
+      return this._errorHandlers.emit(context);
+    }
+    async batch(callback) {
+      const previousBatch = this._activeBatch;
+      const batch = new GlueRequestBatch(this.http, null);
+      this._activeBatch = batch;
+      try {
+        const result = callback();
+        this._activeBatch = previousBatch;
+        batch.close();
+        return await result;
+      } catch (error2) {
+        this._activeBatch = previousBatch;
+        batch.close();
+        throw error2;
+      }
+    }
+    poll(intervalMs, target, options = {}) {
+      return createClientPoller(this, intervalMs, target, options);
+    }
+    async refreshAll(proxies, options = {}) {
+      const list = [...proxies];
+      const unique = [];
+      const seen = new Set;
+      for (const proxy of list) {
+        if (proxy && !seen.has(proxy)) {
+          seen.add(proxy);
+          unique.push(proxy);
+        }
+      }
+      const includeChanges = resolveIncludeChanges(options, false);
+      const run = () => Promise.all(unique.map((proxy) => proxy.$refresh({ includeChanges, silent: options.silent })));
+      await (this._activeBatch?.isOpen ? run() : this.batch(run));
+      return list.filter((proxy) => Boolean(proxy));
     }
     async fetch(url, requestOptions = {}) {
       const response = await this.http.sendRequest(url, requestOptions);
@@ -6258,9 +7903,12 @@ ${expression ? 'Expression: "' + expression + `"
         const proxy = this._registry.getProxy(address);
         if (!proxy)
           return;
+        const record = this._registry.getRecord(address);
+        const htmlHash = node.getAttribute("data-glue-html-hash");
+        if (htmlHash)
+          record.lastHtmlHash = htmlHash;
         const parent = node.parentElement?.closest("[data-glue-address]");
         if (parent) {
-          const record = this._registry.getRecord(address);
           record.owner ||= { address: parent.getAttribute("data-glue-address"), path: null };
         }
         if (!node.hasAttribute("x-data"))
@@ -6269,7 +7917,8 @@ ${expression ? 'Expression: "' + expression + `"
       });
       return nodes;
     }
-    from(element) {
+    from(target) {
+      const element = typeof target === "string" ? typeof document !== "undefined" && target.trim() ? document.querySelector(target) : null : target;
       const root = element?.closest?.("[data-glue-address]");
       const record = root && this._registry.getRecord(root.getAttribute("data-glue-address"));
       return record && !record.disposed ? record.proxy : null;

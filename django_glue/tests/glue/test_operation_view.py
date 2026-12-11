@@ -494,5 +494,13 @@ class GlueInvalidSessionErrorTestCase(TestCase):
         data = json.loads(response.content)['objects'][0]
         self.assertNotIn('error', data)
 
+    def test_head_probe_returns_204_and_get_stays_405(self):
+        head_response = glue_attribute_call_view(self.factory.head('/__dg__/callable_attribute/'))
+        get_response = glue_attribute_call_view(self.factory.get('/__dg__/callable_attribute/'))
+
+        self.assertEqual(head_response.status_code, 204)
+        self.assertEqual(head_response.content, b'')
+        self.assertEqual(get_response.status_code, 405)
+
     def request_context(self, session_key):
         return type('Request', (), {'session': MockSession(session_key=session_key), 'FILES': {}, 'path_info': '/'})()

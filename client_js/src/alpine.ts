@@ -1,6 +1,7 @@
 import Alpine from "alpinejs"
 import morphPlugin from "@alpinejs/morph"
 import {GlueAlpineError} from "./errors"
+import type BaseGlueProxy from "./proxies/base"
 
 // The morph options Glue passes. Alpine types its callbacks for any node;
 // Glue morphs elements only.
@@ -20,6 +21,75 @@ Alpine.directive('glue-component', element => {
     const proxy = globalThis.Glue?.from(element)
     if (proxy) Alpine.addScopeToNode(element, {component: proxy})
 }).before('data')
+
+function parsePollIntervalMs(modifiers: string[]): number {
+    for (const modifier of modifiers) {
+        const match = modifier.match(/^(\d+)(ms|s)$/)
+        if (!match) continue
+        const amount = Number(match[1])
+        return match[2] === 's' ? amount * 1000 : amount
+    }
+    return 2000
+}
+
+Alpine.directive('glue-poll', (element, {modifiers, expression}, {evaluateLater, cleanup}) => {
+    const proxy = globalThis.Glue?.from(element) as BaseGlueProxy | null | undefined
+    if (!proxy) return
+
+    const intervalMs = parsePollIntervalMs(modifiers)
+    const pauseWhenHidden = !modifiers.includes('background')
+    const onlyWhenVisible = modifiers.includes('visible')
+    const silent = !modifiers.includes('loading')
+    const immediate = modifiers.includes('immediate')
+
+    let isVisible = true
+    let observer: IntersectionObserver | null = null
+    if (onlyWhenVisible && typeof IntersectionObserver !== 'undefined') {
+        observer = new IntersectionObserver(entries => {
+            if (entries.length) {
+                isVisible = entries[entries.length - 1].isIntersecting
+            }
+        })
+        observer.observe(element)
+    }
+
+    const trimmed = expression.trim()
+    const wrappedExpression = trimmed
+        ? (/^[\n\s]*(?:if\s*\(|let\b|const\b|var\b|for\b|while\b|try\b)/.test(trimmed)
+            ? `({ __gluePollResult: (async () => { ${trimmed} })() })`
+            : `({ __gluePollResult: (${trimmed.replace(/;+$/, '')}) })`)
+        : ''
+    const evaluate = wrappedExpression ? evaluateLater<{__gluePollResult?: unknown}>(wrappedExpression) : null
+    const run = evaluate
+        ? ({silent: runSilent}: {silent: boolean}) => new Promise<void>((resolve, reject) => {
+            const invoke = () => evaluate(wrapper => {
+                const raw = wrapper && typeof wrapper === 'object' && '__gluePollResult' in wrapper
+                    ? wrapper.__gluePollResult
+                    : wrapper
+                const result = typeof raw === 'function' ? raw() : raw
+                Promise.resolve(result).then(() => resolve(), reject)
+            })
+            if (runSilent && proxy._client) {
+                proxy._client._runSilently(invoke)
+            } else {
+                invoke()
+            }
+        })
+        : undefined
+
+    const stop = proxy.$poll(intervalMs, {
+        pauseWhenHidden,
+        silent,
+        immediate,
+        when: () => element.isConnected && (!onlyWhenVisible || (isVisible && !(element as HTMLElement).hidden)),
+        run,
+    })
+
+    cleanup(() => {
+        stop()
+        observer?.disconnect()
+    })
+})
 
 let installed = false
 let started = false

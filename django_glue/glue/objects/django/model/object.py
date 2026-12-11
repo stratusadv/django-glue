@@ -2,12 +2,13 @@ from __future__ import annotations
 
 import json
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Sequence, cast
+from typing import TYPE_CHECKING, Annotated, Any, Callable, Iterable, Literal, Mapping, Sequence, cast
 
 from django.core.exceptions import ImproperlyConfigured, ObjectDoesNotExist, ValidationError
 from django.db import transaction
 from django.db.models import QuerySet
 from django.forms import ModelChoiceField
+from pydantic import Field, Strict
 
 from django_glue.access import GlueAccess
 from django_glue.encoders import GlueResponseJSONEncoder
@@ -678,6 +679,7 @@ class ModelGlue(
         self,
         field_name: str | None = None,
         search: str = '',
+        offset: Annotated[int, Strict(), Field(ge=0)] = 0,
     ) -> RelatedModelChoicesResult:
         projected_relations = {
             relation_name for relation_name, _subfields in self._projected_relations
@@ -707,6 +709,7 @@ class ModelGlue(
             value_field_name=self._choice_value_field_name_for_field(field_name),
         ).load(
             search=search,
+            offset=offset,
             request=self.request,
         )
 

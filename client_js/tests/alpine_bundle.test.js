@@ -7,6 +7,9 @@ const bundles = [
     ['django_glue.min.js', await Bun.file('django_glue/static/django_glue/js/django_glue.min.js').text()],
 ]
 const windows = []
+// happy-dom shares Element.prototype across Window instances, so restore the
+// host Alpine transition hook after each isolated page runs.
+const originalToggleAndCascade = window.Element.prototype._x_toggleAndCascadeWithTransitions
 
 function createPage() {
     const page = new Window({url: 'http://localhost/'})
@@ -17,6 +20,7 @@ function createPage() {
 
 afterEach(async () => {
     await Promise.all(windows.splice(0).map(page => page.happyDOM.close()))
+    window.Element.prototype._x_toggleAndCascadeWithTransitions = originalToggleAndCascade
 })
 
 describe.each(bundles)('bundled Alpine startup from %s', (_name, bundle) => {

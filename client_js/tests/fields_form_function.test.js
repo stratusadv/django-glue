@@ -1,4 +1,5 @@
 import {describe, expect, test} from "bun:test"
+import Alpine from "alpinejs"
 import GlueClient from "../src/client"
 import {GlueRelationAttribute} from "../src/proxies/attributes"
 import {attributeResponse, createEntry, createPolicyToken} from "./testUtils"
@@ -394,5 +395,358 @@ describe('field-backed proxy facades', () => {
         expect(field.selectedPks).toEqual([2])
         expect(field.selectedChoices.map(choice => choice.label)).toEqual(['Grappling'])
         expect(field.hasChoiceSelected(1)).toBeFalse()
+    })
+
+    test('loadMoreChoices paginates unfiltered choices, shares pages by cache key, and stops when exhausted', async () => {
+        GlueRelationAttribute.loadingCache.clear()
+        const firstEntry = createEntry({
+            policy: {
+                name: 'first_gorilla', address: 'first_gorilla#test',
+                state_snapshot: {skill: null},
+                attributes: ['skill', 'foreign_key_choices'],
+            },
+            staticData: {
+                value_attributes: {skill: {
+                    value_path: 'skill', type: 'ModelChoiceField', editable: true,
+                    choice_model_path: 'app.Skill', choices_cache_key: 'paged-skill-cache',
+                }},
+                callables: {foreign_key_choices: {allowed_arguments: ['field_name', 'search', 'offset']}},
+            },
+        })
+        const secondEntry = createEntry({
+            policy: {
+                name: 'second_gorilla', address: 'second_gorilla#test',
+                state_snapshot: {skill: null},
+                attributes: ['skill', 'foreign_key_choices'],
+            },
+            staticData: {
+                value_attributes: {skill: {
+                    value_path: 'skill', type: 'ModelChoiceField', editable: true,
+                    choice_model_path: 'app.Skill', choices_cache_key: 'paged-skill-cache',
+                }},
+                callables: {foreign_key_choices: {allowed_arguments: ['field_name', 'search', 'offset']}},
+            },
+        })
+        const client = new GlueClient({objects: [firstEntry, secondEntry]})
+        const requests = []
+        let resolvePage2
+        client.http.sendAttributeRequest = async request => {
+            requests.push(request.kwargs)
+            if (request.kwargs.offset === 2) {
+                return await new Promise(resolve => { resolvePage2 = resolve })
+            }
+            return attributeResponse(request.address, {
+                result: {
+                    results: [{value: 1, label: 'Climbing'}, {value: 2, label: 'Grappling'}],
+                    has_more: true,
+                },
+            })
+        }
+
+        const first = client.model.first_gorilla.$fields.skill
+        const second = client.model.second_gorilla.$fields.skill
+
+        await first.ensureChoices()
+        await second.ensureChoices()
+        expect(requests).toEqual([{field_name: 'skill'}])
+        expect(first.hasMoreChoices).toBeTrue()
+        expect(second.hasMoreChoices).toBeTrue()
+
+        const loadingTransitions = []
+        const stopEffect = Alpine.effect(() => {
+            loadingTransitions.push({
+                count: first.choices.length,
+                hasMore: first.hasMoreChoices,
+                loadingMore: first.isLoadingMoreChoices,
+            })
+        })
+
+        // Concurrent loadMoreChoices deduplicates and updates shared fields.
+        const page2A = first.loadMoreChoices()
+        const page2B = second.loadMoreChoices()
+        expect(page2A).toBe(page2B)
+        expect(first.isLoadingMoreChoices).toBeTrue()
+        expect(second.isLoadingMoreChoices).toBeTrue()
+
+        await new Promise(resolve => setTimeout(resolve, 0))
+        resolvePage2(attributeResponse('first_gorilla#test', {
+            result: {
+                results: [{value: 2, label: 'Grappling (Updated)'}, {value: 3, label: 'Striking'}],
+                has_more: false,
+            },
+        }))
+        await Promise.all([page2A, page2B])
+        stopEffect()
+
+        expect(requests).toEqual([
+            {field_name: 'skill'},
+            {field_name: 'skill', offset: 2},
+        ])
+        expect(first.choices).toEqual([
+            {value: 1, label: 'Climbing'},
+            {value: 2, label: 'Grappling (Updated)'},
+            {value: 3, label: 'Striking'},
+        ])
+        expect(second.choices).toEqual(first.choices)
+        expect(first.hasMoreChoices).toBeFalse()
+        expect(second.hasMoreChoices).toBeFalse()
+        expect(first.isLoadingMoreChoices).toBeFalse()
+        expect(loadingTransitions.some(entry => entry.loadingMore === true)).toBeTrue()
+        expect(loadingTransitions.at(-1)).toEqual({
+            count: 3,
+            hasMore: false,
+            loadingMore: false,
+        })
+
+        // Further calls are no-ops once exhausted.
+        await first.loadMoreChoices()
+        expect(requests).toHaveLength(2)
+    })
+
+    test('loadMoreChoices paginates active search results independently of unfiltered cache and ignores stale responses', async () => {
+        GlueRelationAttribute.loadingCache.clear()
+        const manifest = createEntry({
+            policy: {
+                state_snapshot: {skill: null},
+                attributes: ['skill', 'foreign_key_choices'],
+            },
+            staticData: {
+                value_attributes: {skill: {
+                    value_path: 'skill', type: 'ModelChoiceField', editable: true,
+                    choice_model_path: 'app.Skill', choices_cache_key: 'paged-search-cache',
+                }},
+                callables: {foreign_key_choices: {allowed_arguments: ['field_name', 'search', 'offset']}},
+            },
+        })
+        const client = new GlueClient({objects: [manifest]})
+        const requests = []
+        let resolveStaleSearchPage2
+        client.http.sendAttributeRequest = async request => {
+            requests.push(request.kwargs)
+            const {search, offset} = request.kwargs
+            if (!search) {
+                return attributeResponse('gorilla#test', {
+                    result: {results: [{value: 1, label: 'Default 1'}], has_more: true},
+                })
+            }
+            if (search === 'st' && offset === 1) {
+                return await new Promise(resolve => { resolveStaleSearchPage2 = resolve })
+            }
+            if (search === 'st') {
+                return attributeResponse('gorilla#test', {
+                    result: {results: [{value: 10, label: 'Striking'}], has_more: true},
+                })
+            }
+            if (search === 'gr' && !offset) {
+                return attributeResponse('gorilla#test', {
+                    result: {results: [{value: 20, label: 'Grappling'}], has_more: true},
+                })
+            }
+            return attributeResponse('gorilla#test', {
+                result: {results: [{value: 21, label: 'Grabbing'}], has_more: false},
+            })
+        }
+
+        const field = client.model.gorilla.$fields.skill
+        await field.ensureChoices()
+        expect(field.hasMoreChoices).toBeTrue()
+
+        await field.searchChoices('st')
+        expect(field.hasMoreChoices).toBeTrue()
+        const stalePage2 = field.loadMoreChoices()
+        expect(field.isLoadingMoreChoices).toBeTrue()
+
+        await new Promise(resolve => setTimeout(resolve, 0))
+        // Starting a newer search supersedes the in-flight page-2 request.
+        const grSearch = field.searchChoices('gr')
+        expect(field.isLoadingMoreChoices).toBeFalse()
+
+        resolveStaleSearchPage2(attributeResponse('gorilla#test', {
+            result: {results: [{value: 99, label: 'Stale'}], has_more: false},
+        }))
+        await Promise.all([stalePage2, grSearch])
+        expect(field.hasMoreChoices).toBeTrue()
+        expect(field.choices).toEqual([{value: 20, label: 'Grappling'}])
+
+        await field.loadMoreChoices()
+        expect(field.choices).toEqual([
+            {value: 20, label: 'Grappling'},
+            {value: 21, label: 'Grabbing'},
+        ])
+        expect(field.hasMoreChoices).toBeFalse()
+
+        field.clearSearch()
+        expect(field.choices).toEqual([{value: 1, label: 'Default 1'}])
+        expect(field.hasMoreChoices).toBeTrue()
+        expect(requests).toEqual([
+            {field_name: 'skill'},
+            {field_name: 'skill', search: 'st'},
+            {field_name: 'skill', search: 'st', offset: 1},
+            {field_name: 'skill', search: 'gr'},
+            {field_name: 'skill', search: 'gr', offset: 1},
+        ])
+    })
+
+    test('reloadChoices, overrideChoices, failed loadMoreChoices, and manyRelation handle pagination edge cases', async () => {
+        GlueRelationAttribute.loadingCache.clear()
+        const manifest = createEntry({
+            policy: {
+                state_snapshot: {skills: []},
+                attributes: ['skills', 'foreign_key_choices'],
+            },
+            staticData: {
+                value_attributes: {skills: {
+                    value_path: 'skills', type: 'ManyToManyField', editable: true,
+                    choice_model_path: 'app.Skill', choices_cache_key: 'paged-m2m-cache',
+                }},
+                callables: {foreign_key_choices: {allowed_arguments: ['field_name', 'search', 'offset']}},
+            },
+        })
+        const client = new GlueClient({objects: [manifest]})
+        let resolveSlowPage2
+        let mode = 'page1'
+        client.http.sendAttributeRequest = async request => {
+            if (mode === 'page1') {
+                return attributeResponse('gorilla#test', {
+                    result: {results: [{value: 1, label: 'Climbing'}], has_more: true},
+                })
+            }
+            if (mode === 'slowPage2') {
+                return await new Promise(resolve => { resolveSlowPage2 = resolve })
+            }
+            if (mode === 'reload') {
+                return attributeResponse('gorilla#test', {
+                    result: {results: [{value: 2, label: 'Fresh'}], has_more: true},
+                })
+            }
+            if (mode === 'failPage2') {
+                throw new Error('Network down')
+            }
+            return attributeResponse('gorilla#test', {
+                result: {results: [{value: 3, label: 'Recovered'}], has_more: false},
+            })
+        }
+
+        const field = client.model.gorilla.$fields.skills
+        await field.ensureChoices()
+
+        // Failed loadMoreChoices keeps loaded choices + hasMoreChoices and lets next call retry the same offset.
+        mode = 'failPage2'
+        await expect(field.loadMoreChoices()).rejects.toThrow('Network down')
+        expect(field.isLoadingMoreChoices).toBeFalse()
+        expect(field.hasMoreChoices).toBeTrue()
+        expect(field.choices).toEqual([{value: 1, label: 'Climbing'}])
+
+        // In-flight loadMoreChoices superseded by reloadChoices must not clobber reloaded choices.
+        mode = 'slowPage2'
+        const slowPage2 = field.loadMoreChoices()
+        await new Promise(resolve => setTimeout(resolve, 0))
+        mode = 'reload'
+        const reloaded = field.reloadChoices()
+        expect(field.isLoadingMoreChoices).toBeFalse()
+        resolveSlowPage2(attributeResponse('gorilla#test', {
+            result: {results: [{value: 99, label: 'Stale Page 2'}], has_more: false},
+        }))
+        await Promise.all([slowPage2, reloaded])
+        expect(field.choices).toEqual([{value: 2, label: 'Fresh'}])
+        expect(field.hasMoreChoices).toBeTrue()
+
+        mode = 'recoverPage2'
+        await field.loadMoreChoices()
+        expect(field.choices).toEqual([
+            {value: 2, label: 'Fresh'},
+            {value: 3, label: 'Recovered'},
+        ])
+        expect(field.hasMoreChoices).toBeFalse()
+
+        field.addChoice(3)
+        expect(field.selectedChoices).toEqual([{value: 3, label: 'Recovered'}])
+
+        field.overrideChoices([{value: 10, label: 'Custom'}])
+        expect(field.hasMoreChoices).toBeFalse()
+        await field.loadMoreChoices()
+        expect(field.choices).toEqual([{value: 10, label: 'Custom'}])
+    })
+
+    test('loadMoreChoices propagates hasMoreChoices and isLoadingMoreChoices reactivity without tracking choices', async () => {
+        GlueRelationAttribute.loadingCache.clear()
+        const manifest = createEntry({
+            policy: {
+                state_snapshot: {skill: null},
+                attributes: ['skill', 'foreign_key_choices'],
+            },
+            staticData: {
+                value_attributes: {skill: {
+                    value_path: 'skill', type: 'ModelChoiceField', editable: true,
+                    choice_model_path: 'app.Skill', choices_cache_key: 'reactive-x-show-cache',
+                }},
+                callables: {foreign_key_choices: {allowed_arguments: ['field_name', 'search', 'offset']}},
+            },
+        })
+        const client = new GlueClient({objects: [manifest]})
+        let resolvePage2
+        let callCount = 0
+        client.http.sendAttributeRequest = async () => {
+            callCount += 1
+            if (callCount === 1) {
+                return attributeResponse('gorilla#test', {
+                    result: {results: [{value: 1, label: 'Climbing'}], has_more: true},
+                })
+            }
+            return await new Promise(resolve => { resolvePage2 = resolve })
+        }
+
+        const field = client.model.gorilla.$fields.skill
+        await field.ensureChoices()
+
+        const transitions = []
+        const stopEffect = Alpine.effect(() => {
+            transitions.push({
+                hasMore: field.hasMoreChoices,
+                loadingMore: field.isLoadingMoreChoices,
+            })
+        })
+
+        window.__testRelationField = field
+        document.body.innerHTML = `
+            <div id="wrap" x-data="{field: window.__testRelationField}" x-show="field.hasMoreChoices || field.isLoadingMoreChoices">
+                <button id="btn" x-show="!field.isLoadingMoreChoices && field.hasMoreChoices">Load more</button>
+            </div>
+        `
+        try {
+            const wrap = document.getElementById('wrap')
+            const btn = document.getElementById('btn')
+            Alpine.initTree(wrap)
+            await Alpine.nextTick()
+
+            expect(wrap.style.display).not.toBe('none')
+            expect(btn.style.display).not.toBe('none')
+
+            const page2 = field.loadMoreChoices()
+            await Alpine.nextTick()
+
+            expect(wrap.style.display).not.toBe('none')
+            expect(btn.style.display).toBe('none')
+
+            resolvePage2(attributeResponse('gorilla#test', {
+                result: {results: [{value: 2, label: 'Grappling'}], has_more: false},
+            }))
+            await page2
+            await Alpine.nextTick()
+
+            expect(wrap.style.display).toBe('none')
+            expect(btn.style.display).toBe('none')
+            expect(GlueRelationAttribute.loadingCache.get('reactive-x-show-cache').fields.size).toBe(1)
+            expect(transitions).toEqual([
+                {hasMore: true, loadingMore: false},
+                {hasMore: true, loadingMore: true},
+                {hasMore: false, loadingMore: true},
+                {hasMore: false, loadingMore: false},
+            ])
+        } finally {
+            stopEffect()
+            delete window.__testRelationField
+            document.body.innerHTML = ''
+        }
     })
 })

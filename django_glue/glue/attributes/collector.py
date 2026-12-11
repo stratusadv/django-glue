@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from functools import cache, partial
 from typing import TYPE_CHECKING, Any
 
@@ -13,14 +13,27 @@ from django_glue.glue.attributes.attribute import (
     GlueValueRole,
     _resolve_glue_result_annotation,
 )
+from django_glue.glue.file_arguments import (
+    contains_uploaded_file_type,
+    resolve_file_argument_spec,
+)
 from django_glue.serialization import GlueSerializerError, glue_serializer_registry
 
 if TYPE_CHECKING:
     from django_glue.serialization import GlueSerializer
     from django_glue.glue.attributes.declaration import GlueAttributeDeclarationOptions
+    from django_glue.glue.file_arguments import FileArgumentSpec
 
 
 _NAMESPACE_DEPTH_LIMIT = 20
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _CompiledCallableArguments:
+    allowed_arguments: tuple[str, ...]
+    injected_arguments: tuple[str, ...]
+    argument_types: dict[str, GlueSerializer]
+    file_arguments: dict[str, FileArgumentSpec]
 
 
 class GlueAttributeCollector:
@@ -189,6 +202,7 @@ class GlueAttributeCollector:
                     expected_type=options.expected_type,
                     is_nullable=options.is_nullable,
                     is_declared_child=options.is_declared_child,
+                    child_key=options.child_key,
                     getter=options.getter,
                 ),
             )
@@ -197,13 +211,18 @@ class GlueAttributeCollector:
             if options.is_callable
             else GlueAttributeKind.VALUE
         )
-        allowed_arguments, injected_arguments, argument_types = (
+        compiled_arguments = (
             GlueAttributeCollector._compile_callable_arguments(
                 declaration,
                 path,
             )
             if kind == GlueAttributeKind.CALLABLE
-            else ((), (), {})
+            else _CompiledCallableArguments(
+                allowed_arguments=(),
+                injected_arguments=(),
+                argument_types={},
+                file_arguments={},
+            )
         )
         expected_type, is_nullable = (
             _resolve_glue_result_annotation(
@@ -214,6 +233,12 @@ class GlueAttributeCollector:
         )
         serializer = None
         if kind == GlueAttributeKind.VALUE and value_type is not None:
+            if contains_uploaded_file_type(value_type):
+                msg = (
+                    f'Value attribute {path!r} cannot use UploadedFile; '
+                    'use it as a callable argument instead.'
+                )
+                raise TypeError(msg)
             try:
                 serializer = glue_serializer_registry.resolve(value_type)
             except GlueSerializerError as error:
@@ -228,9 +253,10 @@ class GlueAttributeCollector:
                 value_role=options.value_role,
                 serializer=serializer,
                 is_parameter=options.is_parameter,
-                allowed_arguments=allowed_arguments,
-                injected_arguments=injected_arguments,
-                argument_types=argument_types,
+                allowed_arguments=compiled_arguments.allowed_arguments,
+                injected_arguments=compiled_arguments.injected_arguments,
+                argument_types=compiled_arguments.argument_types,
+                file_arguments=compiled_arguments.file_arguments,
                 render_as_html=options.render_as_html,
                 skip_rerender=options.skip_rerender,
                 expected_type=expected_type,
@@ -242,7 +268,7 @@ class GlueAttributeCollector:
     def _compile_callable_arguments(
         declaration: Any | None,
         path: str,
-    ) -> tuple[tuple[str, ...], tuple[str, ...], dict[str, GlueSerializer]]:
+    ) -> _CompiledCallableArguments:
         target = getattr(declaration, 'target', declaration)
         if target is None or not callable(target):
             msg = f'Callable attribute {path!r} requires a callable target.'
@@ -251,6 +277,7 @@ class GlueAttributeCollector:
         allowed_arguments = []
         injected_arguments = []
         argument_types = {}
+        file_arguments = {}
         unwrapped = inspect.unwrap(target)
         for name, parameter in inspect.signature(unwrapped).parameters.items():
             if name == 'self' or parameter.kind in {
@@ -280,14 +307,47 @@ class GlueAttributeCollector:
             else:
                 allowed_arguments.append(name)
                 if annotation is not inspect.Parameter.empty:
-                    argument_types[name] = GlueAttributeCollector._resolve_argument_type(
+                    resolved = GlueAttributeCollector._evaluate_argument_annotation(
                         unwrapped,
                         path,
                         name,
                         annotation,
                     )
+                    file_spec = resolve_file_argument_spec(resolved)
+                    if file_spec is not None:
+                        file_arguments[name] = file_spec
+                    else:
+                        argument_types[name] = GlueAttributeCollector._resolve_argument_type(
+                            unwrapped,
+                            path,
+                            name,
+                            resolved,
+                        )
 
-        return tuple(allowed_arguments), tuple(injected_arguments), argument_types
+        return _CompiledCallableArguments(
+            allowed_arguments=tuple(allowed_arguments),
+            injected_arguments=tuple(injected_arguments),
+            argument_types=argument_types,
+            file_arguments=file_arguments,
+        )
+
+    @staticmethod
+    def _evaluate_argument_annotation(
+        target: Callable[..., Any],
+        path: str,
+        name: str,
+        annotation: Any,
+    ) -> Any:
+        if not isinstance(annotation, str):
+            return annotation
+        try:
+            return eval(annotation, dict(getattr(target, '__globals__', {})))  # noqa: S307
+        except (AttributeError, NameError, SyntaxError, TypeError) as error:
+            msg = (
+                f'Callable attribute {path!r} cannot resolve the annotation of '
+                f'argument {name!r}: {error}. Import its type at runtime.'
+            )
+            raise TypeError(msg) from error
 
     @staticmethod
     def _resolve_argument_type(
@@ -302,15 +362,12 @@ class GlueAttributeCollector:
         cannot block it, and evaluated rather than read through get_type_hints
         so Annotated metadata survives (ADR 038).
         """
-        if isinstance(annotation, str):
-            try:
-                annotation = eval(annotation, dict(getattr(target, '__globals__', {})))  # noqa: S307
-            except (AttributeError, NameError, SyntaxError, TypeError) as error:
-                msg = (
-                    f'Callable attribute {path!r} cannot resolve the annotation of '
-                    f'argument {name!r}: {error}. Import its type at runtime.'
-                )
-                raise TypeError(msg) from error
+        annotation = GlueAttributeCollector._evaluate_argument_annotation(
+            target,
+            path,
+            name,
+            annotation,
+        )
         try:
             serializer = glue_serializer_registry.resolve(annotation)
             serializer.check()

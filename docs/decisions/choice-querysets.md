@@ -37,14 +37,19 @@ Queryset sources are cloned and may carry immutable `QuerySetChoiceOptions` on
 their Django `Query`, allowing configuration to survive queryset cloning and
 `ModelChoiceField` assignment without requiring a custom queryset subclass.
 
-A queryset with no `search_fields` is treated as a deliberately small choice set
-and is loaded completely. A queryset with `search_fields` is a search-only source:
-its unfiltered result is empty, and each non-empty query returns at most
-`search_limit` matches. Search results preserve explicit queryset ordering;
-otherwise Glue adds primary-key ordering for deterministic limits.
+A queryset with neither `search_fields` nor `fields` is treated as a
+deliberately small choice set and is loaded completely. When `fields` is given
+without `search_fields`, `search_fields` defaults to `fields`. A queryset with
+`search_fields` is a bounded searchable source: an unfiltered load returns its
+first `search_limit` rows (preserving explicit queryset ordering, or adding
+primary-key ordering when unordered) so a select populates before the user
+types, and each non-empty query returns at most `search_limit` matches.
 
-There is no relation-choice cursor, next-batch operation, or default batch size.
-`QuerySetGlue` collection pagination remains a separate feature.
+Searchable choice sources support bounded offset pagination for infinite-scroll
+widgets: `foreign_key_choices(field_name, search='', offset=0)` slices
+`[offset : offset + search_limit + 1]` up to `MAX_CHOICE_OFFSET` (1000) and returns
+`{'results': [...], 'has_more': bool}`, while `QuerySetGlue` collection seek
+pagination remains a separate feature.
 
 ## Rich Choice Shape
 
@@ -60,9 +65,12 @@ submitted `value`; `obj.pk` remains the canonical model primary key.
 ## Search Semantics and Trust Boundary
 
 Search fields and result limits are server-owned configuration. The browser sends
-only the relation field name and search text. Search fields must be direct,
-non-relational model fields or declared scalar annotations. Relationship traversal
-is rejected. Glue combines multiple fields with `OR` and `icontains`.
+only the relation field name, search text, and non-negative `offset` (bounded by
+`MAX_CHOICE_OFFSET = 1000`). Search fields must be direct, non-relational model fields or declared scalar annotations. Relationship traversal
+is rejected. Multi-word queries split into up to 8 unique words, match across
+`search_fields` with `OR` and `icontains`, and rank results by relevance (words
+matched, total hits, then per-field hits in `search_fields` order) with the
+queryset's ordering and primary key as deterministic tiebreakers.
 
 Glue does not automatically call `distinct()`. It may be expensive, can interfere
 with PostgreSQL `DISTINCT ON`, and does not reliably remove duplicates when
@@ -71,10 +79,12 @@ must expose a scalar annotation and own its join and deduplication semantics.
 
 ## Browser Behavior and Cache Identity
 
-The relation proxy shares default loaded choices when compatible fields have the
-same server-provided cache key. Search results temporarily replace the visible
-list but do not pollute that cache. A monotonically increasing search generation
-prevents stale or cleared requests from overwriting newer state.
+The relation proxy shares default loaded choices and pagination state
+(`hasMoreChoices`, `isLoadingMoreChoices`, and `loadMoreChoices()`) when
+compatible fields have the same server-provided cache key. Search results
+temporarily replace the visible list and track their own pagination state without
+polluting that cache. A monotonically increasing search generation prevents stale
+or cleared requests from overwriting newer state.
 
 When a user selects search results, the proxy retains those choices independently
 of the current result list so their rich labels remain available after search
@@ -109,8 +119,9 @@ Django versions; Django does not guarantee cross-version pickle compatibility.
 
 ## Rejected Alternatives
 
-- Foreign-key choice batching encourages large select controls and creates cursor,
-  ordering, duplicate, and partial-selection semantics without improving the UX.
+- Seek-cursor batching on foreign-key choices couples search ranking and arbitrary
+  ordering to cursor serialization; simple bounded `offset` pagination (`has_more`
+  + `MAX_CHOICE_OFFSET`) supports infinite scroll cleanly without cursor state.
 - `Glue.choice_queryset()` over-specifies the source type and prevents a coherent
   API for enums, static iterables, and future providers.
 - Form-level dictionaries separate choice behavior from its source.

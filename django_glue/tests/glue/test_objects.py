@@ -1182,6 +1182,69 @@ class DjangoModelGlueObjectTestCase(TestCase):
             [skill.pk],
         )
 
+    def test_model_and_form_foreign_key_choices_paginate_with_offset_and_validate_offset(self):
+        from django import forms
+        from django_glue.exceptions import GlueRequestError
+
+        skills = [Skill.objects.create(name=f'Skill {index}') for index in range(5)]
+
+        model_glue = with_request(ModelGlue(
+            self.gorilla,
+            **glue_context(),
+            fields=['skills'],
+            choices={'skills': Glue.choices(
+                Skill.objects.order_by('pk'),
+                search_fields=['name'],
+                search_limit=2,
+            )},
+        ))
+        model_page = AttributeCallRequestContext.model_construct(
+            request=model_glue.request,
+            target_glue_policy=model_glue.policy,
+            target_glue_updates={'skills': []},
+            target_attribute_name='foreign_key_choices',
+            target_attribute_call_kwargs={'field_name': 'skills', 'offset': 2},
+        )
+        payload, _ = model_glue.process_attribute_call(model_page)
+        self.assertEqual(
+            [choice['value'] for choice in payload['result']['results']],
+            [skills[2].pk, skills[3].pk],
+        )
+        self.assertTrue(payload['result']['has_more'])
+
+        for bad_offset in (-1, '2', True):
+            invalid_context = AttributeCallRequestContext.model_construct(
+                request=model_glue.request,
+                target_glue_policy=model_glue.policy,
+                target_glue_updates={'skills': []},
+                target_attribute_name='foreign_key_choices',
+                target_attribute_call_kwargs={'field_name': 'skills', 'offset': bad_offset},
+            )
+            with self.assertRaises(GlueRequestError):
+                model_glue.process_attribute_call(invalid_context)
+
+        class SkillForm(forms.Form):
+            skill = forms.ModelChoiceField(queryset=Glue.choices(
+                Skill.objects.order_by('pk'),
+                search_fields=['name'],
+                search_limit=2,
+            ))
+
+        form_glue = with_request(FormGlue(SkillForm(), **glue_context(name='skill-form')))
+        form_page = AttributeCallRequestContext.model_construct(
+            request=form_glue.request,
+            target_glue_policy=form_glue.policy,
+            target_glue_updates={'skill': None},
+            target_attribute_name='foreign_key_choices',
+            target_attribute_call_kwargs={'field_name': 'skill', 'offset': 4},
+        )
+        form_payload, _ = form_glue.process_attribute_call(form_page)
+        self.assertEqual(
+            [choice['value'] for choice in form_payload['result']['results']],
+            [skills[4].pk],
+        )
+        self.assertFalse(form_payload['result']['has_more'])
+
     def test_model_save_normalizes_rich_relation_and_file_state(self):
         skill = Skill.objects.create(name='Grappling')
         glue_object = with_request(ModelGlue(
@@ -2114,7 +2177,7 @@ class DjangoFormGlueObjectTestCase(TestCase):
 
         self.assertEqual(
             glue_object.foreign_key_choices(field_name='skill'),
-            {'results': []},
+            {'results': [], 'has_more': False},
         )
 
     def test_static_choices_source_remains_compatible_with_choice_field(self):

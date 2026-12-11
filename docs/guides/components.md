@@ -211,7 +211,7 @@ label, choices and errors are `component.filters.$fields.<name>`, as a glued
 form's are:
 
 ```django
-<input type="search" x-model="component.filters.search" @input.debounce="component.$refresh()">
+<input type="search" x-model="component.filters.search" @input.debounce="component.$refresh({includeChanges: true})">
 <span x-text="component.filters.$fields.sort.label"></span>
 ```
 
@@ -266,7 +266,7 @@ label, choices and `required` are `component.$fields.sort`, so a Spire field
 include binds it with `glue_field='component.sort'`:
 
 ```django
-<select x-model="component.sort" @change="component.$refresh()">
+<select x-model="component.sort" @change="component.$refresh({includeChanges: true})">
     <template x-for="choice in component.$fields.sort.choices" :key="choice.value">
         <option :value="choice.value" x-text="choice.label"></option>
     </template>
@@ -1142,3 +1142,100 @@ class OnboardingComponent(Glue.Component):
   combined with `parameter`, `editable`, `render_as_html`, `skip_rerender` or
   `glue_factory`, cannot decorate a method or property, and is only valid on
   a component.
+
+## Polling, conditional re-renders, and `$onRender`
+
+Poll a component or any Glue proxy on an interval using the `x-glue-poll`
+Alpine directive or `proxy.$poll(intervalMs, options)`, or coordinate
+multiple proxies or custom callbacks with `Glue.poll(intervalMs, target, options)`:
+
+```html
+<div x-glue-poll.2s></div>
+<div x-glue-poll.500ms.visible="component.poll_updates()"></div>
+```
+
+```javascript
+const stop = Glue.poll(2000, [panelA, panelB])
+// Or dynamic targets / custom poll logic:
+const stopDynamic = Glue.poll(2000, () => Glue.refreshAll([
+    Glue.from('#sessions-view'),
+    Glue.from('#chron-view'),
+]))
+```
+
+- Modifiers: duration (`500ms`, `2s`, default `2000ms`), `.background` (keep
+  polling when tab is hidden), `.visible` (pause outside viewport), `.loading`
+  (allow `$loading` to flip; silent by default), and `.immediate`.
+- `proxy.$poll(intervalMs, options)` supports `attribute`, `kwargs`, `includeChanges`,
+  `when`, `pauseWhenHidden`, `pauseWhenOffline`, `silent` (`true` by default),
+  `immediate`, `backoff`, `maxIntervalMs`, `jitter`, and `onError`, returning a
+  `stop()` function and cleaning up automatically on disposal.
+- `Glue.poll(intervalMs, target, options)` accepts an iterable of proxies (refreshed
+  together via `Glue.refreshAll`) or a callback `({silent}) => ...`, sharing the
+  same visibility/offline pause, backoff, `when`, and `stop()` lifecycle (and
+  cleaning up on `Glue.destroy()`).
+- When multiple paused pollers resume together after returning online or switching
+  back to a visible tab, Glue coalesces their catch-up ticks into a single
+  `Glue.batch()` request.
+- `Glue.from(target)` accepts either a DOM `Element` or a CSS selector string
+  (such as `Glue.from('#chat')`) and returns `null` when no live element matches.
+- Mounted components send `html_hash` (digest of raw template HTML) on refreshes
+  and action re-renders; when unchanged and no new children were introduced, the
+  server omits `html` so the DOM stays untouched.
+- A callable decorated with `@Glue.attr(skip_rerender=True)` can still trigger
+  re-rendering conditionally by calling `self.request_rerender()`.
+- Run code after a component updates its DOM with `component.$onRender(cb)` or
+  `@glue:rendered` (which only fire when new `html` arrived). Because Alpine's
+  `x-init` automatically invokes a returned function and `$onRender()` returns an
+  unsubscribe callback, use `@glue:rendered` in templates or write
+  `x-init="void component.$onRender(...)"`.
+
+## Loading state and multi-address batching
+
+- Every proxy exposes reactive `proxy.$loading` (boolean for any call) and
+  `proxy.$calling.<method>` (including `proxy.$calling.$refresh` and namespaced
+  `proxy.$calling.namespace.method`); `Glue.$loading` tracks any active non-silent
+  call across the page. Background polls default to `silent: true` so
+  UI spinners stay calm.
+- Combine independent proxy calls or refreshes into one POST request with
+  `Glue.batch(() => Promise.all([...]))` or
+  `Glue.refreshAll([panelA, panelB], {silent: true})`.
+
+## File uploads in callables and binary downloads
+
+- Callable arguments annotated as `UploadedFile`, `UploadedFile | None`,
+  `list[UploadedFile]`, `Sequence[UploadedFile]`, or `tuple[UploadedFile, ...]`
+  accept `File` / `Blob` / `FileList` values passed in `kwargs` over multipart
+  form data:
+
+  ```python
+  @Glue.attr
+  def attach_file(self, document: UploadedFile) -> str:
+      return document.name
+  ```
+
+- Trigger a browser download from a callable by returning
+  `Glue.DownloadResponse(url=..., filename=...)` or inline
+  `Glue.DownloadResponse(content=..., filename=..., content_type=...)` (bounded
+  by `DJANGO_GLUE_MAX_DOWNLOAD_BYTES`), or call
+  `Glue.http.download(url, {filename})` / `Glue.http.getBlob(url)` directly from
+  JavaScript.
+
+## Messages, error hooks, and replacing children
+
+- Standard `django.contrib.messages` added during an attribute call (when not
+  redirecting) drain automatically into that entry's `effects.messages`, and
+  `Glue.messages.add_message/debug/info/success/warning/error(self, ...)` lets any object or
+  namespace provider enqueue messages without overriding `response`.
+- `Glue.onMessage(cb)` and `Glue.onError(cb)` (as well as proxy-level
+  handlers) accept multiple subscribers and return an unsubscribe function.
+  Proxy-level handlers still intercept global handlers when registered.
+- Pass `key=` to `@Glue.child` (an attribute name, dotted path, tuple of paths,
+  or `lambda self: ...`) when a child depends on owner state such as a selected
+  connector type or record id; Glue automatically initializes a fresh child at
+  its keyed address, updates reactive Alpine bindings in place, and disposes the
+  previous child whenever the key changes.
+- Call `self.replace_child('slot_name')` inside a callable when the underlying
+  `@Glue.child` form/model/queryset must swap or reset imperatively (even when
+  the key did not change); Glue mints a fresh child address, updates reactive
+  Alpine bindings in place, and disposes the superseded child.

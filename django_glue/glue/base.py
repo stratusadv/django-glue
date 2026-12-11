@@ -32,6 +32,7 @@ from django_glue.glue.attributes.registry import GlueAttributeRegistry
 from django_glue.glue.children import GlueChildBinder
 from django_glue.glue.context import GlueObjectEntry
 from django_glue.glue.event import declared_events
+from django_glue.glue.file_arguments import CALL_KWARGS_FILE_PREFIX
 from django_glue.glue.operation import GlueOperation, GlueOperationKind
 from django_glue.glue.policy import GluePolicy
 from django_glue.response import GlueResponse
@@ -47,6 +48,7 @@ if TYPE_CHECKING:
     )
     from django_glue.glue.attributes.presentation import GlueValueAttributePresentation
     from django_glue.glue.children import BoundGlueChild
+    from django_glue.message import GlueMessage
     from django_glue.resolver.attribute_call.context import AttributeCallRequestContext
 
 
@@ -68,6 +70,8 @@ class BaseGlue(ABC):
         self._derived_paths: set[str] = set()
         self._disposed = False
         self._pending_events: list[dict[str, Any]] = []
+        self._pending_messages: list[GlueMessage] = []
+        self._replaced_children: set[str] = set()
         self._uploaded_files: MultiValueDict[str, Any] | None = None
 
     @property
@@ -236,7 +240,16 @@ class BaseGlue(ABC):
         ).bind(
             live_children=live_children,
             reintroduce=reintroduce,
+            replaced=self._replaced_children,
         )
+
+    def replace_child(self, path: str) -> None:
+        """Mark a declared ``@Glue.child`` slot to be rebound at a fresh address after this call."""
+        bound = self._bound_attributes.get(path)
+        if bound is None or bound.attribute.kind is not GlueAttributeKind.CHILD:
+            msg = f'{path!r} is not a declared child slot on {self.name}.'
+            raise ValueError(msg)
+        self._replaced_children.add(path)
 
     @property
     def attributes(self) -> dict[str, BoundGlueAttribute]:
@@ -844,6 +857,24 @@ class BaseGlue(ABC):
                     'arguments': sorted(invalid_arguments),
                 },
             )
+        if call_context.allow_uploaded_files and call_context.allow_callable_files:
+            uploaded_file_arguments = {
+                key.removeprefix(CALL_KWARGS_FILE_PREFIX)
+                for key in call_context.uploaded_files
+                if key.startswith(CALL_KWARGS_FILE_PREFIX)
+            }
+            invalid_file_arguments = uploaded_file_arguments - (
+                admitted_arguments & set(attribute.file_arguments)
+            )
+            if invalid_file_arguments:
+                raise GlueRequestError(
+                    code=GlueRequestErrorCode.INVALID_KWARGS,
+                    message='Uploaded file argument is not admitted by this callable.',
+                    details={
+                        'attribute': attribute.path,
+                        'argument': sorted(invalid_file_arguments)[0],
+                    },
+                )
 
         self._require_authorization(GlueOperation(
             kind=GlueOperationKind.CALL,
@@ -954,10 +985,15 @@ class BaseGlue(ABC):
                 details={'addresses': unknown},
             )
         effects: dict[str, Any] = {
-            'messages': [message.to_dict() for message in response.messages],
+            'messages': [
+                message.to_dict()
+                for message in (*self._pending_messages, *response.messages)
+            ],
         }
         if response.redirect is not None:
             effects['redirect'] = response.redirect
+        if response.download is not None:
+            effects['download'] = response.download
         if dispose:
             effects['dispose'] = dispose
         if self._pending_events:
@@ -978,6 +1014,21 @@ class BaseGlue(ABC):
         for name, parameter in signature.parameters.items():
             if name in attribute.injected_arguments:
                 resolved[name] = call_context.request
+            elif name in attribute.file_arguments:
+                files = (
+                    list(call_context.uploaded_files.getlist(f'{CALL_KWARGS_FILE_PREFIX}{name}'))
+                    if call_context.allow_uploaded_files and call_context.allow_callable_files
+                    else []
+                )
+                should_pass, bound_value = attribute.file_arguments[name].bind(
+                    attribute_path=attribute.path,
+                    argument_name=name,
+                    supplied=supplied,
+                    files=files,
+                    has_default=parameter.default is not inspect.Parameter.empty,
+                )
+                if should_pass:
+                    resolved[name] = bound_value
             elif name in supplied:
                 if name not in attribute.argument_types:
                     resolved[name] = supplied[name]

@@ -95,8 +95,9 @@ class GlueAddressRegistry {
         while (index < doomed.length) {
             const current = doomed[index]
             this.records.forEach(candidate => {
-                const isChild = candidate.owner?.address === current
-                    || isOwnedBy(candidate.address, current)
+                const isChild = candidate.owner
+                    ? candidate.owner.address === current
+                    : isOwnedBy(candidate.address, current)
                 if (isChild && !doomed.includes(candidate.address)) {
                     doomed.push(candidate.address)
                 }

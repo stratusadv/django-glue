@@ -32,6 +32,7 @@ class ReceiverEntry(BaseModel):
     updates: dict[str, Any] = Field(default_factory=dict)
     mounted: list[str] = Field(default_factory=list)
     child_submissions: dict[str, Any] = Field(default_factory=dict)
+    html_hash: str | None = Field(default=None, max_length=64)
 
 
 class AddressedObjectEntry(BaseModel):
@@ -63,6 +64,7 @@ class AddressedObjectEntry(BaseModel):
     mounted: list[str] = Field(default_factory=list)
     child_submissions: dict[str, Any] = Field(default_factory=dict)
     receivers: list[ReceiverEntry] = Field(default_factory=list)
+    html_hash: str | None = Field(default=None, max_length=64)
 
 
 class AttributeCallRequestContext(BaseModel):
@@ -78,8 +80,10 @@ class AttributeCallRequestContext(BaseModel):
     reintroduce: list[str] = Field(default_factory=list)
     mounted: list[str] = Field(default_factory=list)
     child_submissions: dict[str, Any] = Field(default_factory=dict)
+    html_hash: str | None = Field(default=None, max_length=64)
     file_prefix: str = ''
     allow_uploaded_files: bool = True
+    allow_callable_files: bool = True
     suppressed_file_children: frozenset[str] = Field(default_factory=frozenset)
 
     @property

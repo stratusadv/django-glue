@@ -10,6 +10,7 @@ from django.forms import BaseForm, Field, ModelForm
 from django.http import HttpRequest
 
 from django_glue.access import GlueAccess
+from django_glue.glue import address as glue_address
 from django_glue.glue.attributes import GlueAttributeDeclaration
 from django_glue.glue.attributes.attribute import (
     GlueValueRole,
@@ -24,7 +25,7 @@ from django_glue.glue.components import Component, ModelAccessMixin, ModelAccess
 from django_glue.glue.event import GlueEvent, emit_event, is_reserved_event_name
 from django_glue.glue.context import GlueContextManager, TGlue
 from django_glue.glue.function import FunctionGlue
-from django_glue.glue.listener import ReceivedEvent, listener
+from django_glue.glue.listener import GlueEventScope, ReceivedEvent, listener
 from django_glue.glue.model_parameter import BoundedModelParameter, ConcreteModelParameter
 from django_glue.glue.objects.django.computed_attributes import ComputedAttribute
 from django_glue.glue.objects.django.form.object import FormGlue
@@ -37,7 +38,8 @@ from django_glue.glue.options.django import (
     DEFAULT_SEARCH_LIMIT,
     configure_choices,
 )
-from django_glue.response import GlueRedirectResponse, GlueResponse
+from django_glue.message import GlueMessages
+from django_glue.response import GlueDownloadResponse, GlueRedirectResponse, GlueResponse
 
 
 class _GluePropertyDescriptor:
@@ -79,6 +81,50 @@ class _GluePropertyDescriptor:
         return self._property.__get__(instance, owner)
 
 
+def _compile_child_key_path(path: str, *, child: str) -> Callable[[Any], Any]:
+    segments = path.split('.')
+    if not path or not all(segment.isidentifier() for segment in segments):
+        msg = f'Glue.child {child}() key path must be a valid attribute name or dotted path, not {path!r}.'
+        raise ValueError(msg)
+
+    def resolve_path(instance: Any) -> Any:
+        current = instance
+        for index, segment in enumerate(segments):
+            if current is None and index > 0:
+                return None
+            current = getattr(current, segment)
+        return current
+
+    return resolve_path
+
+
+def _compile_child_key(
+    key: str | tuple[str, ...] | Callable[[Any], Any] | None,
+    *,
+    child: str,
+) -> Callable[[Any], Any] | None:
+    if key is None:
+        return None
+    if callable(key):
+        return key
+    if isinstance(key, str):
+        return _compile_child_key_path(key, child=child)
+    if isinstance(key, tuple):
+        if not key:
+            msg = f'Glue.child {child}() tuple key cannot be empty.'
+            raise ValueError(msg)
+        if not all(isinstance(part, str) for part in key):
+            msg = f'Glue.child {child}() tuple key entries must be attribute path strings.'
+            raise TypeError(msg)
+        resolvers = tuple(_compile_child_key_path(part, child=child) for part in key)
+        return lambda instance: tuple(resolve(instance) for resolve in resolvers)
+    msg = (
+        f'Glue.child {child}() key must be a string attribute path, tuple of paths, '
+        f'or callable, not {type(key).__name__}.'
+    )
+    raise TypeError(msg)
+
+
 class _GlueChildDescriptor(_GluePropertyDescriptor):
     """
     A child its owner declares: an island with its own token and access. The
@@ -89,8 +135,16 @@ class _GlueChildDescriptor(_GluePropertyDescriptor):
     See ``Glue.child`` for declaring and reading one.
     """
 
-    def __init__(self, func: Callable, /, **options: Any) -> None:
+    def __init__(
+        self,
+        func: Callable,
+        /,
+        *,
+        key: str | tuple[str, ...] | Callable[[Any], Any] | None = None,
+        **options: Any,
+    ) -> None:
         super().__init__(func)
+        self._child_key = _compile_child_key(key, child=func.__qualname__)
         expected_type = self.__glue_options__.expected_type
         is_nullable = self.__glue_options__.is_nullable
         if expected_type is None:
@@ -122,7 +176,8 @@ class _GlueChildDescriptor(_GluePropertyDescriptor):
             expected_type=expected_type,
             is_nullable=is_nullable,
             is_declared_child=True,
-            getter=self._glue_object,
+            child_key=self._child_key,
+            getter=self._initialize,
         )
 
     def __get__(self, instance, owner=None):
@@ -142,10 +197,19 @@ class _GlueChildDescriptor(_GluePropertyDescriptor):
         if submitted is not None:
             return submitted
         # Built by its initializer once per request: a component lives for one request (ADR 049).
+        # When ``key=`` is declared, re-initialize if the owner's key value changed mid-call.
         initialized = instance.__dict__.setdefault('_initialized_children', {})
-        if self._name not in initialized:
-            initialized[self._name] = self._initialize(instance)
-        return initialized[self._name]
+        cache_token = (
+            None
+            if self._child_key is None
+            else glue_address._child_key_digest(self._name, self._child_key(instance))
+        )
+        cached = initialized.get(self._name)
+        if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_token:
+            return cached[1]
+        glue_object = self._initialize(instance)
+        initialized[self._name] = (cache_token, glue_object)
+        return glue_object
 
     def _initialize(self, instance: Any) -> BaseGlue | None:
         """
@@ -177,12 +241,20 @@ class _GlueChildDescriptor(_GluePropertyDescriptor):
         return child_type.wrap(value, name=self._name, **{'access': instance.access, **self._options})
 
 
-def _child(func: Callable | None = None, /, **options: Any) -> Any:
+def _child(
+    func: Callable | None = None,
+    /,
+    *,
+    key: str | tuple[str, ...] | Callable[[Any], Any] | None = None,
+    **options: Any,
+) -> Any:
     """
     Declares a child: an island with its own signed token, access and calls.
     Written bare or with the options of the Glue object its return annotation
-    is registered with. A method that returns a Django form is wrapped in a
-    ``FormGlue`` under the child's name, which takes ``access`` and
+    is registered with. Pass ``key=`` (an attribute path string, tuple of paths,
+    or callable taking ``self``) to automatically rebuild and rebind the slot
+    whenever that key changes. A method that returns a Django form is wrapped
+    in a ``FormGlue`` under the child's name, which takes ``access`` and
     ``editable``; with no ``access`` it has its owner's (ADR 050):
 
         @Glue.child(access=Glue.Access.CHANGE)
@@ -208,8 +280,8 @@ def _child(func: Callable | None = None, /, **options: Any) -> Any:
     A child with VIEW access is never submitted.
     """
     if func is None:
-        return partial(_GlueChildDescriptor, **options)
-    return _GlueChildDescriptor(func, **options)
+        return partial(_GlueChildDescriptor, key=key, **options)
+    return _GlueChildDescriptor(func, key=key, **options)
 
 
 def _attr(*args: Any, **kwargs: Any) -> Any:
@@ -388,14 +460,17 @@ class Glue:
     SessionAttr = _session_attr
     ComponentField = _component_field
     event = _event
+    EventScope = GlueEventScope
     listener = staticmethod(listener)
     ReceivedEvent = ReceivedEvent
     html_attr = _html_attr
     namespace = GlueNamespace
     property = _GluePropertyDescriptor
     child = _child
+    messages = GlueMessages
     Response = GlueResponse
     RedirectResponse = GlueRedirectResponse
+    DownloadResponse = GlueDownloadResponse
 
     @staticmethod
     def fields(*paths: str, **relations: abc.Sequence[str]) -> tuple[str, ...]:

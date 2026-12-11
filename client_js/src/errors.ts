@@ -67,5 +67,46 @@ class GlueAlpineError extends Error {
     }
 }
 
+class GlueTransportError extends Error {
+    readonly isTransportError = true
+    override cause?: unknown
+
+    constructor(message: string, options?: {cause?: unknown}) {
+        super(message)
+        this.name = 'GlueTransportError'
+        this.cause = options?.cause
+    }
+}
+
+class GlueNetworkError extends GlueTransportError {
+    constructor(message: string, options?: {cause?: unknown}) {
+        super(message, options)
+        this.name = 'GlueNetworkError'
+    }
+}
+
+class GlueTimeoutError extends GlueTransportError {
+    timeoutSeconds: number
+
+    constructor(message: string, timeoutSeconds: number, options?: {cause?: unknown}) {
+        super(message, options)
+        this.name = 'GlueTimeoutError'
+        this.timeoutSeconds = timeoutSeconds
+    }
+}
+
+function isGlueTransportError(error: unknown): boolean {
+    return error instanceof GlueTransportError || (error instanceof GlueHttpError && error.status >= 500)
+}
+
 export type {GlueOwnerReference}
-export {GlueAddressError, GlueAlpineError, GlueHttpError, GlueProxyError}
+export {
+    GlueAddressError,
+    GlueAlpineError,
+    GlueHttpError,
+    GlueNetworkError,
+    GlueProxyError,
+    GlueTimeoutError,
+    GlueTransportError,
+    isGlueTransportError,
+}

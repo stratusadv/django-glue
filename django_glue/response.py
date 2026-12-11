@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 from dataclasses import dataclass
 from typing import Any, ClassVar, Iterable, Self
 
@@ -8,6 +9,7 @@ from django.http import HttpRequest, HttpResponse, JsonResponse
 from django.template.response import TemplateResponse
 from django.urls import reverse
 
+from django_glue.conf import settings as glue_settings
 from django_glue.encoders import GlueResponseJSONEncoder, iter_nested_values
 from django_glue.exceptions import GlueError
 from django_glue.message import GlueMessage
@@ -21,6 +23,7 @@ class GlueResponse:
     messages: Iterable[GlueMessage] | None = None
     status: int = 200
     redirect: dict[str, Any] | None = None
+    download: dict[str, Any] | None = None
     dispose: Iterable[str] | None = None
     html: str | None = None
     objects: list[dict[str, Any]] | None = None
@@ -128,6 +131,111 @@ class GlueRedirectResponse:
                 )
             }
         )
+
+
+def _has_control_chars(value: str) -> bool:
+    return any(ord(char) < 32 or ord(char) == 127 for char in value)
+
+
+def _validate_download_filename(filename: str) -> str:
+    if not isinstance(filename, str) or not filename.strip():
+        msg = 'Download filename must be a non-empty string.'
+        raise ValueError(msg)
+    stripped = filename.strip()
+    if (
+        _has_control_chars(filename)
+        or '/' in filename
+        or '\\' in filename
+        or '..' in filename
+        or stripped in {'.', '..'}
+    ):
+        msg = (
+            'Download filename must not contain path separators, '
+            'control characters, or traversal.'
+        )
+        raise ValueError(msg)
+    return stripped
+
+
+def _validate_download_url(url: str) -> str:
+    if (
+        not isinstance(url, str)
+        or not url
+        or not url.startswith('/')
+        or url.startswith('//')
+        or _has_control_chars(url)
+    ):
+        msg = (
+            'Download url must be a relative path starting with a single "/" '
+            'and containing no control characters.'
+        )
+        raise ValueError(msg)
+    return url
+
+
+def _build_inline_download(
+    *,
+    content: bytes | bytearray | str,
+    filename: str | None,
+    content_type: str,
+) -> dict[str, Any]:
+    if filename is None:
+        msg = 'GlueDownloadResponse requires filename when content is provided.'
+        raise ValueError(msg)
+    validated_filename = _validate_download_filename(filename)
+
+    raw = content.encode('utf-8') if isinstance(content, str) else content
+    if not isinstance(raw, bytes | bytearray):
+        msg = f'Download content must be bytes, bytearray, or str, not {type(content).__name__}.'
+        raise TypeError(msg)
+    raw_bytes = bytes(raw)
+
+    max_bytes = glue_settings.DJANGO_GLUE_MAX_DOWNLOAD_BYTES
+    if len(raw_bytes) > max_bytes:
+        msg = (
+            f'Download content ({len(raw_bytes)} bytes) exceeds '
+            f'DJANGO_GLUE_MAX_DOWNLOAD_BYTES ({max_bytes} bytes); '
+            'pass url= to stream large files instead.'
+        )
+        raise ValueError(msg)
+
+    encoded = base64.b64encode(raw_bytes).decode('ascii')
+    return {
+        'filename': validated_filename,
+        'content_type': content_type or 'application/octet-stream',
+        'content_base64': encoded,
+    }
+
+
+class GlueDownloadResponse:
+    """Return a file download effect from a ``@Glue.attr`` callable."""
+
+    def __new__(
+        cls,
+        *,
+        url: str | None = None,
+        content: bytes | str | None = None,
+        filename: str | None = None,
+        content_type: str = 'application/octet-stream',
+        result: Any = None,
+        messages: Iterable[GlueMessage] | None = None,
+    ) -> GlueResponse:
+        if (url is None) == (content is None):
+            msg = 'GlueDownloadResponse requires exactly one of url or content.'
+            raise ValueError(msg)
+
+        if url is not None:
+            download: dict[str, Any] = {'url': _validate_download_url(url)}
+            if filename is not None:
+                download['filename'] = _validate_download_filename(filename)
+        else:
+            download = _build_inline_download(
+                content=content,
+                filename=filename,
+                content_type=content_type,
+            )
+
+        return GlueResponse(result=result, messages=messages, download=download)
 
 
 def render_html_payload(

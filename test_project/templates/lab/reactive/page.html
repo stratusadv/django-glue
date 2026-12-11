@@ -1,0 +1,21 @@
+{% extends 'base.html' %}
+{% load django_glue %}
+
+{% block content %}
+    <div id="reactive-lab"
+         x-data="{
+             renderHookCount: 0,
+             renderEventCount: 0,
+             globalLoadingSeen: false
+         }"
+         x-init="$watch(() => Glue.$loading, val => { if (val) globalLoadingSeen = true })">
+        <div data-testid="global-loading" x-text="Glue.$loading ? 'loading' : 'idle'"></div>
+        <div data-testid="http-status" x-text="Glue.http.status"></div>
+        <div data-testid="global-offline" x-text="Glue.$offline ? 'offline' : 'online'"></div>
+
+        {% glue_component 'lab/reactive_status' %}
+        {% glue_component 'lab/page_event_sibling' %}
+        {% glue_component 'lab/dynamic_child_host' slot_label='v1' %}
+    </div>
+{% endblock %}
+

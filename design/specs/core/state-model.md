@@ -1146,6 +1146,27 @@ therefore consume component events through normal DOM event semantics;
 non-rendered Glue families use the universal proxy `$on()` API because they
 have no canonical element.
 
+An object's `effects` channel also carries `effects.download` when a callable
+returns `Glue.DownloadResponse` (either same-origin `url` or base64-encoded
+inline `content` bounded by `DJANGO_GLUE_MAX_DOWNLOAD_BYTES`), and
+`django.contrib.messages` added during an attribute call (when `effects.redirect`
+is absent) auto-drain into `effects.messages` alongside `Glue.messages.*`.
+
+Callable parameters explicitly annotated with Django `UploadedFile` (optional or
+homogeneous sequence variants) receive multipart uploads under `call_kwargs.*`;
+`UploadedFile` remains rejected on `Glue.attr` value attributes and callable
+re-render passes set `allow_callable_files=False`.
+
+Client-side HTTP configuration uses `Glue.config.http` (`beforeRequest`,
+`afterResponse`, `onRequestError` with `retry()`, `maxRetries`), transport failures raise
+structured `GlueTransportError` subclasses (`GlueNetworkError`,
+`GlueTimeoutError`) while caller aborts pass through unwrapped, `Glue.$offline` /
+`Glue.$online` and `Glue.http` track HTTP reachability (using
+`HEAD /__dg__/callable_attribute/` `204` as the default `ping()` probe),
+`Glue.batch` / `Glue.refreshAll` bundle calls via `GlueRequestBatch`,
+`$loading` / `$calling.<attr>` track non-silent in-flight calls, and `onMessage` /
+`onError` support multiple subscribers returning unsubscribe functions.
+
 An event is down-only output: it is not signed into the successor token, is
 never hydrated, and grants no authority to a listener. JavaScript may dispatch
 a browser event with the same name, so no DOM event is evidence of a successful
@@ -1181,7 +1202,7 @@ Submitting the client's pending edits is the opt-in form:
 
 ```javascript
 await form.$refresh()                  // read; pending edits stay local
-await form.$refresh({submit: true})    // admit pending edits, then re-derive
+await form.$refresh({includeChanges: true})    // admit pending edits, then re-derive
 ```
 
 The default matters because `$refresh()` is also the polling primitive. A form
@@ -1673,8 +1694,11 @@ allowlisted `search_fields`, which remain validated against the related model's
 exposed leaves on every request. `search_fields` defaults to `fields` when
 omitted, and an unfiltered load of a searchable source returns its first
 `search_limit` rows in queryset order, so a plain select populates without a
-search. Each choice's `obj` carries `pk`, `__str__`, and the configured
-`fields`.
+search. Searchable sources support bounded `offset` pagination (capped by
+`MAX_CHOICE_OFFSET`, returning `{'results': [...], 'has_more': bool}` with
+primary-key tiebreaking across pages), exposed on the client relation attribute
+as `loadMoreChoices()`, `hasMoreChoices`, and `isLoadingMoreChoices`. Each
+choice's `obj` carries `pk`, `__str__`, and the configured `fields`.
 
 `Glue.choices(..., label_formatter=...)` renders each choice's `label`
 server-side from a function taking `(instance)` or `(request, instance)` and
@@ -1937,6 +1961,7 @@ Response:
       "effects": {
         "messages": [],
         "redirect": null,
+        "download": null,
         "events": [
           { "name": "saved", "detail": { "pk": 471 } }
         ],
@@ -1946,6 +1971,15 @@ Response:
   ]
 }
 ```
+
+Mounted component request entries may also carry `html_hash`, causing the server
+to omit `html` when the re-rendered template digest is unchanged and no new
+children were introduced (and send `html_hash` alongside `html` when changed).
+`BaseGlue.replace_child(path)` mints a fresh child address (`owner["r<hex>:path"]`),
+and `@Glue.child(key=...)` binds a key-hashed child address (`owner["k<hash>:path"]`,
+or `owner["r<hex>:k<hash>:path"]` after an imperative reset), into the successor
+token's `children` map so the client binds the new child reactively and disposes
+the displaced one.
 
 The policy token signs the subject, target parameters, capability,
 `state_snapshot`, shallow `children` map, and temporal constraints as one
@@ -2787,8 +2821,8 @@ compression is introduced.
   (§10). `GlueResponse.from_error`'s whole-response shape survives for envelope
   faults only.
 - **`$refresh()` no longer submits editable drafts by default.** Polling a form
-  therefore stops pushing half-typed input, and `$refresh({submit: true})` is the
-  explicit form (§6).
+  therefore stops pushing half-typed input, and `$refresh({includeChanges: true})` is the
+  explicit form (`submit` remains as a deprecated alias) (§6).
 - **Server injection reserves names as well as types.** An unannotated parameter
   named `request` becomes a declaration error rather than a client-writable
   argument, closing the remaining half of `comparative-analysis` §4.3.

@@ -1,14 +1,33 @@
+import { GlueRequestBatch } from "./batch"
 import type GlueConfig from "./config"
-import type {GlueRequestContext} from "./config"
-import {GlueHttpError} from "./errors"
-import {serializeValue, shouldJsonSerializePostData} from "./utils"
+import type { GlueHttpErrorContext, GlueRequestContext } from "./config"
+import { GlueHttpReachability } from "./reachability"
+import type {
+    GlueHttpStatus,
+    GlueHttpStatusListener,
+    GlueHttpStatusState,
+} from "./reachability"
+import {
+    assertSameOriginUrl,
+    base64ToBlob,
+    filenameFromUrl,
+    parseContentDispositionFilename,
+    triggerBlobDownload,
+} from "./downloads"
+import type { GlueDownloadOptions, GlueDownloadResult } from "./downloads"
+import {
+    GlueHttpError,
+    GlueNetworkError,
+    GlueTimeoutError,
+    GlueTransportError,
+} from "./errors"
+import { serializeValue, shouldJsonSerializePostData } from "./utils"
 import type {
     GlueAttributeCallResponse,
     GlueChildSubmission,
     GlueErrorData,
     GlueReceiverEntry,
     GlueRequestEntry,
-    GlueResponseEntry,
     GlueSubmittedForm,
 } from "./wire"
 
@@ -22,6 +41,7 @@ interface GlueRequestOptions {
     credentials?: RequestCredentials
     timeoutSeconds?: number
     signal?: AbortSignal | null
+    responseType?: 'auto' | 'blob'
 }
 
 interface GlueHttpResponse<TData = unknown> {
@@ -48,23 +68,74 @@ interface GlueAttributeRequest {
     reintroduce?: string[] | null
     companions?: GlueCompanion[]
     mounted?: string[]
+    htmlHash?: string | null
     childSubmissions?: Record<string, GlueChildSubmission> | null
     receivers?: GlueReceiverRequest[]
     signal?: AbortSignal | null
     batch?: GlueRequestBatch | null
+    onBatchSettled?: () => void
 }
 
 // A receiver the request names (ADR 044). One with files to upload is left
 // out: its caller then delivers to it with a request of its own.
-type GlueReceiverRequest = Pick<GlueAttributeRequest, 'address' | 'policyToken' | 'updates' | 'mounted' | 'childSubmissions'>
+type GlueReceiverRequest = Pick<
+    GlueAttributeRequest,
+    'address' | 'policyToken' | 'updates' | 'mounted' | 'htmlHash' | 'childSubmissions'
+>
 
 type GlueAttributeResponse = GlueHttpResponse<GlueAttributeCallResponse>
 
+function isReadableStream(value: unknown): boolean {
+    return typeof ReadableStream !== 'undefined' && value instanceof ReadableStream
+}
+
 class GlueHttp {
     _config: GlueConfig
+    _reachability: GlueHttpReachability
 
     constructor(config: GlueConfig) {
         this._config = config
+        this._reachability = new GlueHttpReachability(this._config)
+    }
+
+    get status(): GlueHttpStatus {
+        return this._reachability.status
+    }
+
+    get online(): boolean {
+        return this._reachability.online
+    }
+
+    get offline(): boolean {
+        return this._reachability.offline
+    }
+
+    get lastError(): unknown {
+        return this._reachability.lastError
+    }
+
+    onStatusChange(listener: GlueHttpStatusListener): () => boolean {
+        return this._reachability.onStatusChange(listener)
+    }
+
+    onReconnect(listener: GlueHttpStatusListener): () => boolean {
+        return this._reachability.onReconnect(listener)
+    }
+
+    ping(): Promise<boolean> {
+        return this._reachability.ping()
+    }
+
+    markOnline(): void {
+        this._reachability.markOnline()
+    }
+
+    markOffline(error: unknown = null): void {
+        this._reachability.markOffline(error)
+    }
+
+    destroy(): void {
+        this._reachability.destroy()
     }
 
     getCookie(name: string): string | null {
@@ -79,107 +150,252 @@ class GlueHttp {
         return null
     }
 
+    assertSameOriginUrl(url: string): void {
+        assertSameOriginUrl(url)
+    }
+
     async sendRequest<TData = unknown>(url: string, requestOptions: GlueRequestOptions = {}): Promise<GlueHttpResponse<TData>> {
-        const controller = new AbortController()
-        if (requestOptions.signal?.aborted) {
-            controller.abort(requestOptions.signal.reason)
-        } else {
-            requestOptions.signal?.addEventListener(
-                'abort',
-                () => controller.abort(requestOptions.signal?.reason),
-                {once: true},
+        const handleAttemptError = async (
+            error: GlueHttpError | GlueTransportError,
+            request: GlueRequestContext,
+            attempt: number,
+        ): Promise<GlueHttpResponse<TData>> => {
+            const errorHooks = this._config.http.getErrorHooks()
+            if (!errorHooks.length) {
+                throw error
+            }
+
+            const rawBody = requestOptions.payload ?? requestOptions.body
+            const canRetry = (
+                attempt < this._config.http.maxRetries &&
+                !isReadableStream(rawBody) &&
+                !isReadableStream(request.body) &&
+                !requestOptions.signal?.aborted
             )
-        }
-        const headers: Record<string, string> = {}
-        for (const [key, value] of Object.entries(requestOptions.headers || {})) {
-            if (value !== null && value !== undefined) {
-                headers[key] = value
-            }
-        }
-        const method = requestOptions.method || 'GET'
-        let contentType = requestOptions.contentType
-        let payload = requestOptions.payload ?? requestOptions.body
-        let csrfProtected = requestOptions.csrfProtected
 
-        if (method === 'GET') {
-            contentType = null
-            payload = null
-            csrfProtected = false
-        }
-
-        if (contentType && contentType !== 'multipart/form-data') {
-            headers['Content-Type'] = contentType
-        }
-
-        if (contentType === 'application/json' && payload) {
-            payload = shouldJsonSerializePostData(payload) ?
-                JSON.stringify(payload) :
-                payload
-        }
-
-        if (csrfProtected !== false) {
-            const csrfToken = this.getCookie(this._config.csrfCookieName)
-            if (csrfToken !== null) {
-                headers['X-CSRFToken'] = csrfToken
-            }
-        }
-
-        const request: GlueRequestContext = {
-            url,
-            method,
-            headers,
-            body: payload as BodyInit | null | undefined,
-            timeoutSeconds: requestOptions.timeoutSeconds ?? this._config.requestTimeoutSeconds,
-            signal: controller.signal,
-        }
-        if (requestOptions.credentials !== undefined) {
-            request.credentials = requestOptions.credentials
-        }
-
-        const configured = this._config.applyRequestConfigurers(request)
-        if (configured) {
-            await configured
-        }
-        if (controller.signal.aborted) {
-            throw controller.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
-        }
-
-        const requestHeaders: Record<string, string> = {}
-        for (const [key, value] of Object.entries(request.headers || {})) {
-            if (value !== null && value !== undefined) {
-                requestHeaders[key] = value
-            }
-        }
-
-        const fetchInit: RequestInit = {
-            method: request.method,
-            body: request.body,
-            headers: requestHeaders,
-            signal: controller.signal,
-        }
-        if (request.credentials !== undefined) {
-            fetchInit.credentials = request.credentials
-        }
-
-        const timeoutId = setTimeout(() => controller.abort(), request.timeoutSeconds * 1000)
-
-        try {
-            const response = await fetch(request.url, fetchInit)
-
-            if (!response.ok) {
-                throw await this._buildRequestError(response)
+            let retriedPromise: Promise<GlueHttpResponse<TData>> | null = null
+            const retry = async (): Promise<GlueHttpResponse<TData>> => {
+                if (!canRetry) {
+                    throw error
+                }
+                if (!retriedPromise) {
+                    retriedPromise = executeAttempt(attempt + 1)
+                }
+                return await retriedPromise
             }
 
-            const isJson = (response.headers.get('Content-Type') || '').includes('json')
-            return {
-                ok: response.ok,
-                payload: await response.clone().text(),
-                httpResponse: response,
-                data: isJson ? await response.json() : null,
+            const context: GlueHttpErrorContext<TData> = {
+                error,
+                request,
+                attempt,
+                retry,
             }
-        } finally {
-            clearTimeout(timeoutId)
+
+            for (const hook of errorHooks) {
+                const result = await hook(context as GlueHttpErrorContext)
+                if (result && typeof result === 'object' && 'httpResponse' in result) {
+                    return result as GlueHttpResponse<TData>
+                }
+            }
+
+            if (retriedPromise) {
+                return await retriedPromise
+            }
+
+            throw error
         }
+
+        const executeAttempt = async (attempt: number): Promise<GlueHttpResponse<TData>> => {
+            const controller = new AbortController()
+            const onCallerAbort = () => controller.abort(requestOptions.signal?.reason)
+            if (requestOptions.signal?.aborted) {
+                controller.abort(requestOptions.signal.reason)
+            } else {
+                requestOptions.signal?.addEventListener('abort', onCallerAbort, { once: true })
+            }
+
+            try {
+                const headers: Record<string, string> = {}
+                for (const [key, value] of Object.entries(requestOptions.headers || {})) {
+                    if (value !== null && value !== undefined) {
+                        headers[key] = value
+                    }
+                }
+                const method = requestOptions.method || 'GET'
+                let contentType = requestOptions.contentType
+                let payload = requestOptions.payload ?? requestOptions.body
+                let csrfProtected = requestOptions.csrfProtected
+
+                if (method === 'GET') {
+                    contentType = null
+                    payload = null
+                    csrfProtected = false
+                }
+
+                if (contentType && contentType !== 'multipart/form-data') {
+                    headers['Content-Type'] = contentType
+                }
+
+                if (contentType === 'application/json' && payload) {
+                    payload = shouldJsonSerializePostData(payload)
+                        ? JSON.stringify(payload)
+                        : payload
+                }
+
+                if (csrfProtected !== false) {
+                    const csrfToken = this.getCookie(this._config.csrfCookieName)
+                    if (csrfToken !== null) {
+                        headers['X-CSRFToken'] = csrfToken
+                    }
+                }
+
+                const request: GlueRequestContext = {
+                    url,
+                    method,
+                    headers,
+                    body: payload as BodyInit | null | undefined,
+                    timeoutSeconds: requestOptions.timeoutSeconds ?? this._config.requestTimeoutSeconds,
+                    signal: controller.signal,
+                }
+                if (requestOptions.credentials !== undefined) {
+                    request.credentials = requestOptions.credentials
+                }
+
+                const configured = this._config.http.applyBeforeRequest(request)
+                if (configured) {
+                    await configured
+                }
+                if (controller.signal.aborted) {
+                    throw controller.signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+                }
+
+                const requestHeaders: Record<string, string> = {}
+                for (const [key, value] of Object.entries(request.headers || {})) {
+                    if (value !== null && value !== undefined) {
+                        requestHeaders[key] = value
+                    }
+                }
+
+                const fetchInit: RequestInit = {
+                    method: request.method,
+                    body: request.body,
+                    headers: requestHeaders,
+                    signal: controller.signal,
+                }
+                if (request.credentials !== undefined) {
+                    fetchInit.credentials = request.credentials
+                }
+
+                let timedOut = false
+                const timeoutId = setTimeout(() => {
+                    timedOut = true
+                    controller.abort()
+                }, request.timeoutSeconds * 1000)
+
+                try {
+                    const readTimedOrNetwork = async <T>(operation: () => Promise<T>): Promise<T> => {
+                        try {
+                            return await operation()
+                        } catch (error) {
+                            clearTimeout(timeoutId)
+                            if (timedOut) {
+                                const timeoutError = new GlueTimeoutError(
+                                    `Request to ${request.url} timed out after ${request.timeoutSeconds}s.`,
+                                    request.timeoutSeconds,
+                                    { cause: error },
+                                )
+                                this._reachability.markOffline(timeoutError)
+                                throw timeoutError
+                            }
+                            if (controller.signal.aborted) {
+                                throw error
+                            }
+                            if (error instanceof TypeError) {
+                                const networkError = new GlueNetworkError(error.message, { cause: error })
+                                this._reachability.markOffline(networkError)
+                                throw networkError
+                            }
+                            throw error
+                        }
+                    }
+
+                    let response: Response
+                    try {
+                        response = await fetch(request.url, fetchInit)
+                    } catch (error) {
+                        clearTimeout(timeoutId)
+                        if (timedOut) {
+                            const timeoutError = new GlueTimeoutError(
+                                `Request to ${request.url} timed out after ${request.timeoutSeconds}s.`,
+                                request.timeoutSeconds,
+                                { cause: error },
+                            )
+                            this._reachability.markOffline(timeoutError)
+                            return await handleAttemptError(timeoutError, request, attempt)
+                        }
+                        if (controller.signal.aborted) {
+                            throw error
+                        }
+                        const networkError = new GlueNetworkError(
+                            error instanceof Error ? error.message : 'Network request failed.',
+                            { cause: error },
+                        )
+                        this._reachability.markOffline(networkError)
+                        return await handleAttemptError(networkError, request, attempt)
+                    }
+
+                    try {
+                        response = await readTimedOrNetwork(
+                            () => this._config.http.applyAfterResponse(response, request),
+                        )
+
+                        if (!response.ok) {
+                            const httpError = await readTimedOrNetwork(() => this._buildRequestError(response))
+                            if (httpError.status >= 500) {
+                                this._reachability.markOffline(httpError)
+                            } else {
+                                this._reachability.markOnline()
+                            }
+                            clearTimeout(timeoutId)
+                            return await handleAttemptError(httpError, request, attempt)
+                        }
+
+                        if (requestOptions.responseType === 'blob') {
+                            const blob = await readTimedOrNetwork(() => response.blob())
+                            this._reachability.markOnline()
+                            return {
+                                ok: response.ok,
+                                payload: '',
+                                httpResponse: response,
+                                data: blob as TData,
+                            }
+                        }
+
+                        const isJson = (response.headers.get('Content-Type') || '').includes('json')
+                        const payload = await readTimedOrNetwork(() => response.clone().text())
+                        const parsedData = isJson ? await readTimedOrNetwork(() => response.json()) : null
+                        this._reachability.markOnline()
+                        return {
+                            ok: response.ok,
+                            payload,
+                            httpResponse: response,
+                            data: parsedData,
+                        }
+                    } catch (error) {
+                        if (error instanceof GlueTransportError) {
+                            return await handleAttemptError(error, request, attempt)
+                        }
+                        throw error
+                    }
+                } finally {
+                    clearTimeout(timeoutId)
+                }
+            } finally {
+                requestOptions.signal?.removeEventListener('abort', onCallerAbort)
+            }
+        }
+
+        return await executeAttempt(0)
     }
 
     async get<TData = unknown>(url: string, params?: unknown, headers: Record<string, string> = {}) {
@@ -216,6 +432,37 @@ class GlueHttp {
         })
     }
 
+    async getBlob(url: string, requestOptions: GlueRequestOptions = {}): Promise<GlueHttpResponse<Blob>> {
+        this.assertSameOriginUrl(url)
+        return await this.sendRequest<Blob>(url, {
+            ...requestOptions,
+            responseType: 'blob',
+        })
+    }
+
+    async download(url: string, optionsOrFilename: string | GlueDownloadOptions = {}): Promise<GlueDownloadResult> {
+        const options: GlueDownloadOptions = typeof optionsOrFilename === 'string'
+            ? { filename: optionsOrFilename }
+            : optionsOrFilename
+        const { filename: explicitFilename, ...requestOptions } = options
+        const response = await this.getBlob(url, requestOptions)
+        const blob = response.data as Blob
+        const headerFilename = parseContentDispositionFilename(
+            response.httpResponse.headers.get('Content-Disposition'),
+        )
+        const filename = explicitFilename || headerFilename || filenameFromUrl(url) || 'download'
+        this.triggerBlobDownload(blob, filename)
+        return { blob, filename, response }
+    }
+
+    triggerBlobDownload(blob: Blob, filename = 'download'): void {
+        triggerBlobDownload(blob, filename)
+    }
+
+    base64ToBlob(contentBase64: string, contentType = 'application/octet-stream'): Blob {
+        return base64ToBlob(contentBase64, contentType)
+    }
+
     async sendAttributeRequest({
         address,
         policyToken,
@@ -225,21 +472,30 @@ class GlueHttp {
         reintroduce = null,
         companions = [],
         mounted = [],
+        htmlHash = null,
         childSubmissions = null,
         receivers = [],
         signal = null,
         batch = null,
+        onBatchSettled,
     }: GlueAttributeRequest): Promise<GlueAttributeResponse> {
-        const {files, data} = this._extractFiles(serializeValue(updates) as Record<string, unknown>)
+        const { files, data } = this._extractFiles(serializeValue(updates) as Record<string, unknown>)
 
         const entry: GlueRequestEntry = {
             address,
             policy_token: policyToken,
             updates: data,
         }
-        if (attribute !== null) entry.call = {attribute, kwargs}
+        if (attribute !== null) {
+            const extractedKwargs = this._extractFiles(kwargs, { preserveEmptyObjects: true })
+            Object.entries(extractedKwargs.files).forEach(([key, fileValue]) => {
+                files[`call_kwargs.${key}`] = fileValue
+            })
+            entry.call = { attribute, kwargs: extractedKwargs.data }
+        }
         if (reintroduce) entry.reintroduce = reintroduce
         if (mounted.length) entry.mounted = mounted
+        if (htmlHash) entry.html_hash = htmlHash
         if (childSubmissions) {
             const extracted = this._extractChildSubmissionFiles(childSubmissions)
             Object.assign(files, extracted.files)
@@ -254,6 +510,7 @@ class GlueHttp {
                 updates: extracted.data,
             }
             if (receiver.mounted?.length) receiverEntry.mounted = receiver.mounted
+            if (receiver.htmlHash) receiverEntry.html_hash = receiver.htmlHash
             if (receiver.childSubmissions) {
                 const childExtracted = this._extractChildSubmissionFiles(receiver.childSubmissions)
                 if (Object.keys(childExtracted.files).length) return []
@@ -270,9 +527,12 @@ class GlueHttp {
 
         // A request with files travels alone, as does one its batch refuses.
         if (!batch?.accepts(entries) || Object.keys(files).length) {
+            onBatchSettled?.()
             return await this._postEntries(entries, files, signal)
         }
-        return await batch.add(entries)
+        const pending = batch.add(entries)
+        onBatchSettled?.()
+        return await pending
     }
 
     async _postEntries(
@@ -296,7 +556,10 @@ class GlueHttp {
         return await this.postForm(this._config.attributeUrlPath, formData, {}, true, signal)
     }
 
-    _extractFiles(obj: Record<string, unknown> | null | undefined) {
+    _extractFiles(
+        obj: Record<string, unknown> | null | undefined,
+        { preserveEmptyObjects = false }: { preserveEmptyObjects?: boolean } = {},
+    ) {
         const files: Record<string, GlueFileValue> = {}
         const data: Record<string, unknown> = {}
 
@@ -305,7 +568,25 @@ class GlueHttp {
             value instanceof Blob ||
             value instanceof FileList
 
+        const extractArrayItem = (item: unknown): unknown => {
+            if (typeof item === 'function') return undefined
+            if (item instanceof Date) return item.toISOString()
+            if (Array.isArray(item)) return item.map(extractArrayItem)
+            if (item && typeof item === 'object') {
+                return this._extractFiles(item as Record<string, unknown>, { preserveEmptyObjects }).data
+            }
+            return item
+        }
+
         const extractFromValue = (value: unknown, key: string): unknown => {
+            if (typeof value === 'function') {
+                return undefined
+            }
+
+            if (value instanceof Date) {
+                return value.toISOString()
+            }
+
             if (isFileValue(value)) {
                 files[key] = value
                 return undefined
@@ -314,7 +595,7 @@ class GlueHttp {
             if (Array.isArray(value)) {
                 const hasFiles = value.some(item => item instanceof File || item instanceof Blob)
                 if (!hasFiles) {
-                    return value
+                    return preserveEmptyObjects ? value.map(extractArrayItem) : value
                 }
                 files[key] = value.filter(item => item instanceof File || item instanceof Blob)
                 const nonFiles = value.filter(item => !(item instanceof File || item instanceof Blob))
@@ -322,18 +603,22 @@ class GlueHttp {
             }
 
             if (value && typeof value === 'object') {
-                const nested = this._extractFiles(value as Record<string, unknown>)
+                const nested = this._extractFiles(value as Record<string, unknown>, { preserveEmptyObjects })
+                const hadNestedFiles = Object.keys(nested.files).length > 0
                 Object.entries(nested.files).forEach(([nestedKey, fileValue]) => {
                     files[`${key}.${nestedKey}`] = fileValue
                 })
-                return Object.keys(nested.data).length > 0 ? nested.data : undefined
+                if (Object.keys(nested.data).length > 0) {
+                    return nested.data
+                }
+                return preserveEmptyObjects && !hadNestedFiles ? {} : undefined
             }
 
             return value
         }
 
         Object.entries(obj || {}).forEach(([key, value]) => {
-            const wrapped = value && typeof value === 'object' ? (value as {value?: unknown}).value : undefined
+            const wrapped = value && typeof value === 'object' ? (value as { value?: unknown }).value : undefined
             if (isFileValue(wrapped)) {
                 files[key] = wrapped
                 return
@@ -345,7 +630,7 @@ class GlueHttp {
             }
         })
 
-        return {files, data}
+        return { files, data }
     }
 
     _childSubmissionFileKey(path: string, fieldKey: string, rowKey?: string): string {
@@ -391,12 +676,12 @@ class GlueHttp {
             data[path] = extractedSubmission
         })
 
-        return {files, data}
+        return { files, data }
     }
 
     async _buildRequestError(response: Response): Promise<GlueHttpError> {
         const body = await response.text()
-        let payload: {result?: {error?: GlueErrorData}, error?: GlueErrorData} | null = null
+        let payload: { result?: { error?: GlueErrorData }, error?: GlueErrorData } | null = null
 
         try {
             payload = JSON.parse(body)
@@ -415,80 +700,18 @@ class GlueHttp {
     }
 }
 
-interface GluePendingRequest {
-    entries: GlueRequestEntry[]
-    resolve: (response: GlueAttributeResponse) => void
-    reject: (error: unknown) => void
-}
-
-// Collects up to `size` attribute requests into one POST and hands each
-// caller its own share of the response (ADR 025). It sends when the last
-// request arrives, or on the next task if some never do.
-class GlueRequestBatch {
-    _http: GlueHttp
-    _size: number
-    _pending: GluePendingRequest[]
-    _timer: ReturnType<typeof setTimeout> | null
-    _sent: boolean
-
-    constructor(http: GlueHttp, size: number) {
-        this._http = http
-        this._size = size
-        this._pending = []
-        this._timer = null
-        this._sent = false
-    }
-
-    // A batch takes no request after it is sent, and never two entries for
-    // one address, which the endpoint rejects as a whole.
-    accepts(entries: GlueRequestEntry[]): boolean {
-        if (this._sent) return false
-        const addresses = new Set(this._pending.flatMap(item => item.entries.map(entry => entry.address)))
-        return entries.every(entry => !addresses.has(entry.address))
-    }
-
-    add(entries: GlueRequestEntry[]): Promise<GlueAttributeResponse> {
-        return new Promise((resolve, reject) => {
-            this._pending.push({entries, resolve, reject})
-            if (this._pending.length >= this._size) this._send()
-            else this._timer ??= setTimeout(() => this._send(), 0)
-        })
-    }
-
-    async _send() {
-        if (this._timer !== null) clearTimeout(this._timer)
-        this._sent = true
-        const pending = this._pending
-        try {
-            const response = await this._http._postEntries(pending.flatMap(item => item.entries), {}, null)
-            // The response lists each requested entry followed by the
-            // children it introduced; hand each caller its own run.
-            const owners = new Map(pending.flatMap((item, index) => (
-                item.entries.map((entry): [string, number] => [entry.address, index])
-            )))
-            const shares: GlueResponseEntry[][] = pending.map(() => [])
-            let owner = 0
-            ;(response.data?.objects || []).forEach(object => {
-                owner = owners.get(object?.address) ?? owner
-                shares[owner].push(object)
-            })
-            pending.forEach((item, index) => item.resolve({
-                ...response,
-                data: {...response.data, objects: shares[index]},
-            }))
-        } catch (error) {
-            pending.forEach(item => item.reject(error))
-        }
-    }
-}
-
 export type {
     GlueAttributeRequest,
     GlueAttributeResponse,
     GlueCompanion,
+    GlueDownloadOptions,
+    GlueDownloadResult,
     GlueHttpResponse,
+    GlueHttpStatus,
+    GlueHttpStatusListener,
+    GlueHttpStatusState,
     GlueReceiverRequest,
     GlueRequestOptions,
 }
-export {GlueRequestBatch}
+export { GlueRequestBatch }
 export default GlueHttp

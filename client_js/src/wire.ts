@@ -64,6 +64,12 @@ export interface GlueChoice {
     has_html_label?: boolean
 }
 
+// RelatedModelChoicesResult in glue/options/django/choices.py.
+export interface GlueRelatedModelChoicesResult {
+    results: GlueChoice[]
+    has_more?: boolean
+}
+
 // One entry of static_data.value_attributes. A value attribute without a
 // presentation sends only value_path and editable (BaseGlue.get_static_data()
 // in glue/base.py); its presentation's schema() (GlueValueAttributePresentation
@@ -154,10 +160,19 @@ export interface GlueEmittedEvent {
     detail: Record<string, unknown>
 }
 
+// GlueDownloadResponse.download / _build_inline_download() in django_glue/response.py.
+export interface GlueDownloadEffect {
+    url?: string
+    filename?: string
+    content_type?: string
+    content_base64?: string
+}
+
 // BaseGlue._effects_payload() in glue/base.py.
 export interface GlueEffects {
     messages: GlueMessage[]
-    redirect?: {url: string}
+    redirect?: { url: string }
+    download?: GlueDownloadEffect
     dispose?: string[]
     events?: GlueEmittedEvent[]
 }
@@ -186,6 +201,7 @@ export interface GlueAddressedEntry {
     computed_data?: GlueComputedData
     result: unknown
     html?: string
+    html_hash?: string
     effects: GlueEffects
 }
 
@@ -248,6 +264,7 @@ export interface GlueRequestEntry {
     call?: GlueAttributeCall
     reintroduce?: string[]
     mounted?: string[]
+    html_hash?: string
     child_submissions?: Record<string, GlueChildSubmission>
     receivers?: GlueReceiverEntry[]
 }
@@ -260,6 +277,7 @@ export interface GlueReceiverEntry {
     policy_token: string
     updates: Record<string, unknown>
     mounted?: string[]
+    html_hash?: string
     child_submissions?: Record<string, GlueChildSubmission>
 }
 

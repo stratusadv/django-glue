@@ -150,6 +150,18 @@ def row_confirmed(self, event: Glue.ReceivedEvent[TransactionRowComponent]) -> N
     self.last_confirmed_merchant = event.source.transaction.merchant
 ```
 
+By default, `@Glue.listener(...)` uses `scope=Glue.EventScope.DESCENDANTS` and
+only hears components mounted inside its subtree or returned by its descendants'
+callables. Pass `scope=Glue.EventScope.PAGE` to opt into listening to a mounted
+sibling or elsewhere-mounted component anywhere on the page; when the emitter is
+mounted, the server answers the sibling in the same response via ADR 044:
+
+```python
+@Glue.listener(FilterPanelComponent.changed, scope=Glue.EventScope.PAGE)
+def filter_changed(self, event: Glue.ReceivedEvent[FilterPanelComponent]) -> None:
+    self.selected_category = event.detail.get('category', '')
+```
+
 `event.detail` is the payload the client relayed and is untrusted, like callable
 arguments. Read what you need from `event.source` or the database.
 
@@ -159,5 +171,6 @@ that shows data another component changes must declare `rerender_on` for the
 events that change it, or it shows what it last rendered. See
 [keeping children](../components.md#a-parents-re-render-keeps-its-children).
 
-Loading and transport errors remain normal promise behavior: set local loading
-state before `await`, catch errors, and clear loading state in `finally`.
+Reactive loading state is built in (`proxy.$loading`, `proxy.$calling.save`,
+and `Glue.$loading`), and transport/network failures surface as structured
+errors testable with `Glue.errors.isGlueTransportError(error)`.

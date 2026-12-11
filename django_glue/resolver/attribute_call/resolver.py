@@ -4,7 +4,7 @@ import logging
 from typing import TYPE_CHECKING, Any
 
 from django.db import transaction
-from django.http import JsonResponse
+from django.http import HttpResponse, JsonResponse
 from pydantic import ValidationError
 
 from django_glue.encoders import GlueResponseJSONEncoder
@@ -16,6 +16,11 @@ from django_glue.exceptions import (
 from django_glue.glue import policy
 from django_glue.glue.event import RECEIVE_ATTRIBUTE, declared_event_identities
 from django_glue.glue.registry import glue_class_registry
+from django_glue.message import (
+    discard_queued_django_messages,
+    drain_queued_django_messages,
+    queued_django_message_count,
+)
 from django_glue.middleware.call import run_glue_call_hooks
 from django_glue.resolver.attribute_call.context import (
     AddressedObjectEntry,
@@ -36,6 +41,18 @@ logger = logging.getLogger(__name__)
 
 
 class GlueAttributeCallResolver(GlueResolver[AttributeCallBatchContext]):
+    http_method_names = ['post', 'head']
+
+    def head(
+        self,
+        request: HttpRequest,
+        *_args: Any,
+        **_kwargs: Any,
+    ) -> HttpResponse:
+        """Lightweight reachability probe for ``Glue.http.ping()``."""
+        del request
+        return HttpResponse(status=204)
+
     def _create_context_from_request(
         self,
         request: HttpRequest,
@@ -136,9 +153,11 @@ class GlueAttributeCallResolver(GlueResolver[AttributeCallBatchContext]):
             target_attribute_call_kwargs=entry.call.kwargs if entry.call else {},
             reintroduce=entry.reintroduce,
             mounted=entry.mounted,
+            html_hash=entry.html_hash,
             child_submissions=entry.child_submissions,
             allow_uploaded_files=allow_uploaded_files,
         )
+        message_start = queued_django_message_count(context.request)
         try:
             decoded.verify_request(context.request)
             run_glue_call_hooks(call_context, context.resolved_origins)
@@ -147,7 +166,17 @@ class GlueAttributeCallResolver(GlueResolver[AttributeCallBatchContext]):
             )
             entry_payload, introduced = glue_object.process_attribute_call(call_context)
         except GlueError as error:
+            discard_queued_django_messages(context.request, message_start)
             return [self._error_entry(entry, error)]
+        except Exception:
+            discard_queued_django_messages(context.request, message_start)
+            raise
+
+        effects = entry_payload.setdefault('effects', {})
+        if effects.get('redirect') is None:
+            drained = drain_queued_django_messages(context.request, message_start)
+            if drained:
+                effects.setdefault('messages', []).extend(drained)
 
         return [entry_payload, *introduced]
 
@@ -231,6 +260,7 @@ class GlueAttributeCallResolver(GlueResolver[AttributeCallBatchContext]):
                 call=AttributeCall(attribute=RECEIVE_ATTRIBUTE, kwargs={'events': events}),
                 mounted=receiver.mounted,
                 child_submissions=receiver.child_submissions,
+                html_hash=receiver.html_hash,
             ),
             allow_uploaded_files=False,
         )

@@ -205,6 +205,59 @@ describe('component listeners', () => {
         ])
     })
 
+    test('page_listeners delivers sibling events in one request via ADR 044 receivers', async () => {
+        const sibling = componentEntry({address: 'sibling#test', staticData: {page_listeners: [COUNTED]}})
+        const ancestorOnly = componentEntry({address: 'bystander#test', staticData: {listeners: [COUNTED]}})
+        const card = componentEntry({
+            address: CARD,
+            ancestors: [],
+            attributes: ['increment'],
+            staticData: {
+                callables: {increment: {allowed_arguments: []}},
+                events: ['counted'],
+                event_ids: {counted: COUNTED},
+            },
+        })
+        const client = new GlueClient({objects: [sibling, ancestorOnly, card]})
+        globalThis.Glue = client
+        document.body.innerHTML = `<div data-glue-address="sibling#test" data-glue-html-hash="sib-hash-1">before</div><div data-glue-address="bystander#test"></div><div data-glue-address="${CARD}">card 0</div>`
+        client.registerComponentsFromDom(document)
+
+        const requests = []
+        const originalPost = client.http._postEntries.bind(client.http)
+        client.http._postEntries = async entries => {
+            requests.push(entries)
+            return {
+                ok: true,
+                payload: '',
+                httpResponse: new Response(null, {status: 200}),
+                data: {
+                    objects: [
+                        {
+                            address: CARD,
+                            result: null,
+                            html: `<div data-glue-address="${CARD}">card 1</div>`,
+                            effects: {messages: [], events: [{name: 'counted', detail: {value: 2}}]},
+                        },
+                        {
+                            address: 'sibling#test',
+                            result: null,
+                            html: `<div data-glue-address="sibling#test">after</div>`,
+                            effects: {messages: []},
+                        },
+                    ],
+                },
+            }
+        }
+        expect(typeof originalPost).toBe('function')
+
+        await client._registry.getProxy(CARD).increment()
+
+        expect(requests).toHaveLength(1)
+        expect(requests[0][0].receivers.map(r => [r.address, r.html_hash])).toEqual([['sibling#test', 'sib-hash-1']])
+        expect(document.querySelector('[data-glue-address="sibling#test"]').textContent).toBe('after')
+    })
+
     test('a failed delivery still applies the source morph and resolves the source call', async () => {
         const {client, card} = tallyClient()
         const errors = []

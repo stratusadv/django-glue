@@ -35,7 +35,7 @@ describe('$refresh', () => {
         expect(proxy.birthday).toBe('1980-01-01')
     })
 
-    test('submit sends pending edits for admission', async () => {
+    test('includeChanges sends pending edits for admission', async () => {
         const {client, proxy} = model()
         const requests = []
         client.http.sendAttributeRequest = async request => {
@@ -50,10 +50,43 @@ describe('$refresh', () => {
         }
         proxy.name = 'Submitted'
 
-        await proxy.$refresh({submit: true})
+        await proxy.$refresh({includeChanges: true})
 
         expect(requests[0].updates).toEqual({name: 'Submitted'})
         expect(proxy._record.canonical.name).toBe('Submitted')
+    })
+
+    test('deprecated submit option warns and falls back while includeChanges takes precedence', async () => {
+        const {client, proxy} = model()
+        const requests = []
+        client.http.sendAttributeRequest = async request => {
+            requests.push(request)
+            return attributeResponse('gorilla#test', {
+                policy_token: createPolicyToken({
+                    state_snapshot: {id: 1, name: request.updates.name || 'Koko', birthday: '1971-07-04'},
+                }),
+                result: null,
+                effects: {messages: []},
+            })
+        }
+
+        const warnings = []
+        const originalWarn = console.warn
+        console.warn = (...args) => warnings.push(args.join(' '))
+        try {
+            proxy.name = 'ViaSubmit'
+            await proxy.$refresh({submit: true})
+            expect(requests[0].updates).toEqual({name: 'ViaSubmit'})
+            expect(warnings).toHaveLength(1)
+            expect(warnings[0]).toContain('includeChanges')
+
+            proxy.name = 'Ignored'
+            await proxy.$refresh({includeChanges: false, submit: true})
+            expect(requests[1].updates).toEqual({})
+            expect(warnings).toHaveLength(2)
+        } finally {
+            console.warn = originalWarn
+        }
     })
 
     test('queues behind an in-flight call on the same address', async () => {

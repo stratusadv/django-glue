@@ -76,7 +76,7 @@ server objects.
     the same `$refresh()` operation. Glue refreshes the named object through
     its own token and adapter; it does not infer dependencies from database
     writes or broadcast stringly typed global events. Refresh reads by default
-    and submits pending editable updates only under `{submit: true}`, so
+    and submits pending editable updates only under `{includeChanges: true}`, so
     polling never pushes a half-typed draft.
 14. **Compute together, own together.** Outputs that require one coherent or
     expensive derivation belong to one addressed object and share ordinary

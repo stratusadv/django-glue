@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+from enum import StrEnum
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, Callable, Generic, TypeVar
 
@@ -12,11 +13,17 @@ from django_glue.glue.operation import GlueOperation, GlueOperationKind
 if TYPE_CHECKING:
     from django.http import HttpRequest
 
+    from django_glue.glue.base import BaseGlue
     from django_glue.glue.components.component import Component
     from django_glue.glue.policy import GluePolicy
 
 
-SourceT = TypeVar('SourceT', bound='Component')
+SourceT = TypeVar('SourceT', bound='BaseGlue')
+
+
+class GlueEventScope(StrEnum):
+    DESCENDANTS = 'descendants'
+    PAGE = 'page'
 
 
 class ReceivedEvent(Generic[SourceT]):
@@ -72,7 +79,11 @@ class GlueListener:
         *,
         required_access: GlueAccess,
         skip_rerender: bool,
+        scope: GlueEventScope = GlueEventScope.DESCENDANTS,
     ) -> None:
+        if not isinstance(scope, GlueEventScope):
+            msg = f'Glue.listener scope must be a GlueEventScope, not {scope!r}.'
+            raise TypeError(msg)
         parameters = list(inspect.signature(function).parameters.values())[1:]
         if len(parameters) > 1:
             msg = f'Listener {function.__name__!r} takes at most one argument, the received event.'
@@ -81,6 +92,7 @@ class GlueListener:
         self.event_identities = tuple(event.identity for event in events)
         self.required_access = required_access
         self.skip_rerender = skip_rerender
+        self.scope = scope
         self.takes_event = bool(parameters)
         self.name = function.__name__
 
@@ -120,8 +132,12 @@ def listener(
     *events: GlueEvent,
     required_access: GlueAccess = GlueAccess.VIEW,
     skip_rerender: bool = False,
+    scope: GlueEventScope = GlueEventScope.DESCENDANTS,
 ) -> Callable[[Callable[..., None]], GlueListener]:
     require_declared_events(events, 'Glue.listener')
+    if not isinstance(scope, GlueEventScope):
+        msg = f'Glue.listener scope must be a GlueEventScope, not {scope!r}.'
+        raise TypeError(msg)
 
     def decorate(function: Callable[..., None]) -> GlueListener:
         return GlueListener(
@@ -129,6 +145,7 @@ def listener(
             events,
             required_access=required_access,
             skip_rerender=skip_rerender,
+            scope=scope,
         )
 
     return decorate

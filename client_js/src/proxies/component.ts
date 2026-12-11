@@ -17,10 +17,34 @@ interface GlueComponentStaticData extends GlueStaticData {
     children?: Record<string, GlueChildSlot & {submits_with_owner?: boolean}>
     rerender_on?: string[]
     listeners?: string[]
+    page_listeners?: string[]
 }
+
+interface GlueRenderContext {
+    element: Element
+    proxy: GlueComponentProxy
+}
+
+interface GlueRenderEventDetail {
+    $address: string
+    proxy: GlueComponentProxy
+    element: Element
+}
+
+type GlueRenderListener = (context: GlueRenderContext) => unknown
 
 class GlueComponentProxy extends HtmlRenderer(BaseGlueProxy) {
     declare _valueAttributes: Record<string, GlueValueAttribute> | undefined
+    declare _renderListeners: Set<GlueRenderListener>
+
+    constructor(options: ConstructorParameters<typeof BaseGlueProxy>[0]) {
+        super(options)
+        Object.defineProperty(this, '_renderListeners', {
+            value: new Set<GlueRenderListener>(),
+            enumerable: false,
+            configurable: true,
+        })
+    }
 
     // Each value attribute's description, as a form's and a model's fields
     // are reached: a field attribute's label and choices (ADR 051).
@@ -51,6 +75,9 @@ class GlueComponentProxy extends HtmlRenderer(BaseGlueProxy) {
             fields.mounted = [...root.querySelectorAll('[data-glue-address]')].map(
                 element => element.getAttribute('data-glue-address')!,
             )
+            if (attribute !== 'render' && this._record.lastHtmlHash) {
+                fields.htmlHash = this._record.lastHtmlHash
+            }
         }
 
         const slots = (this._record.staticData as GlueComponentStaticData)?.children || {}
@@ -90,20 +117,65 @@ class GlueComponentProxy extends HtmlRenderer(BaseGlueProxy) {
         }
     }
 
-    // The events this component reacts to: those it re-renders on, and those
-    // it listens for when they come from one of its descendants.
+    // The events this component reacts to: those it re-renders on, page-wide
+    // listeners, and descendant-scoped listeners when coming from a descendant.
     _reactionsTo(events: GlueReceivedEvent[], fromDescendant: boolean): GlueReceivedEvent[] {
         const staticData: GlueComponentStaticData = this._record.staticData || {}
         const reacting = new Set([
             ...(staticData.rerender_on || []),
+            ...(staticData.page_listeners || []),
             ...(fromDescendant ? staticData.listeners || [] : []),
         ])
         return events.filter(({event}) => reacting.has(event))
     }
 
+    $onRender(callback: GlueRenderListener): () => boolean {
+        if (typeof callback !== 'function') {
+            throw new TypeError('Glue $onRender listener must be a function.')
+        }
+        this._renderListeners.add(callback)
+        return () => this._renderListeners.delete(callback)
+    }
+
+    override _onDispose(): void {
+        super._onDispose()
+        this._renderListeners.clear()
+    }
+
+    _notifyRendered(): void {
+        const element = this.$el
+        if (!element) return
+        const context: GlueRenderContext = {element, proxy: this}
+        const reportError = (error: unknown) => {
+            if (!this._dispatchError({error, proxy: this})) {
+                console.error(error)
+            }
+        }
+        for (const listener of [...this._renderListeners]) {
+            try {
+                Promise.resolve(listener(context)).catch(reportError)
+            } catch (error) {
+                reportError(error)
+            }
+        }
+        if (typeof CustomEvent !== 'undefined') {
+            const detail: GlueRenderEventDetail = {
+                $address: this._record.address,
+                proxy: this,
+                element,
+            }
+            const domEvent: CustomEvent<GlueRenderEventDetail> & {source?: GlueComponentProxy} = new CustomEvent(
+                'glue:rendered',
+                {detail, bubbles: false},
+            )
+            domEvent.source = this
+            element.dispatchEvent(domEvent)
+        }
+    }
+
     async _applyResponse(target: GlueAddressedEntry, result: unknown): Promise<void> {
         // Components reacting to this response's events re-render too, so
-        // this component's own morph waits for them and the page changes once.
+        // this component's own update waits for them and the page changes once.
         await Promise.allSettled(this._deliverEvents(target))
         // Only HTML rooted at this component's own address (its render(),
         // whether called directly or returned by an action) replaces it. Any
@@ -116,8 +188,13 @@ class GlueComponentProxy extends HtmlRenderer(BaseGlueProxy) {
                 ?.getAttribute('data-glue-address') === this._record.address
         ) {
             await (result as HtmlResult).renderOuterHtml(this.$el)
+            if (target.html_hash !== undefined) {
+                this._record.lastHtmlHash = target.html_hash
+            }
+            this._notifyRendered()
         }
     }
 }
 
+export type {GlueRenderContext, GlueRenderEventDetail, GlueRenderListener}
 export default GlueComponentProxy

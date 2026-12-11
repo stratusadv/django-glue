@@ -38,6 +38,7 @@ class GlueAttributeDeclarationOptions:
     expected_type: type[Any] | None = None
     is_nullable: bool = False
     is_declared_child: bool = False
+    child_key: Callable[[Any], Any] | None = None
     # How Glue reads a child slot, given its owner, where that differs from reading the attribute.
     getter: Callable[[Any], Any] | None = None
 

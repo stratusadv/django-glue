@@ -1,0 +1,28 @@
+<section data-testid="reactive-status"
+         x-data="{ renderEvents: 0, renderHooks: 0, uploadResult: '' }"
+         x-init="void component.$onRender(() => { renderHooks += 1 })"
+         @glue:rendered="renderEvents += 1">
+    <div data-testid="status-text" x-text="component.status"></div>
+    <div data-testid="server-tick">{{ component.server_tick }}</div>
+    <div data-testid="slow-runs" x-text="component.slow_runs"></div>
+    <div data-testid="render-hooks" x-text="renderHooks"></div>
+    <div data-testid="render-events" x-text="renderEvents"></div>
+    <div data-testid="proxy-loading" x-text="component.$loading ? 'loading' : 'idle'"></div>
+    <div data-testid="calling-slow" x-text="component.$calling.slow_action ? 'calling' : 'idle'"></div>
+    <div data-testid="upload-result" x-text="uploadResult"></div>
+
+    <div data-testid="poll-region" x-glue-poll.120ms></div>
+
+    <button type="button" @click="await component.bump_status({label: 'bumped'})">Bump Status</button>
+    <button type="button" @click="await component.quiet_nop()">Quiet Nop</button>
+    <button type="button" @click="await component.force_render_bump()">Force Rerender</button>
+    <button type="button" @click="await component.slow_action()">Slow Action</button>
+    <button type="button" @click="await component.download_inline()">Download Inline</button>
+    <button type="button" @click="await component.download_url()">Download Url</button>
+    <button type="button" @click="await component.trigger_messages()">Trigger Messages</button>
+
+    <input type="file"
+           data-testid="upload-input"
+           @change="uploadResult = JSON.stringify(await component.upload_doc({doc: $event.target.files[0]}))">
+</section>
+
