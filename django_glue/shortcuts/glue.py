@@ -177,7 +177,7 @@ class _GlueChildDescriptor(_GluePropertyDescriptor):
             is_nullable=is_nullable,
             is_declared_child=True,
             child_key=self._child_key,
-            getter=self._initialize,
+            getter=self._resolve_for_binding,
         )
 
     def __get__(self, instance, owner=None):
@@ -189,6 +189,27 @@ class _GlueChildDescriptor(_GluePropertyDescriptor):
         child_type = glue_child_type_registry.for_glue_class(type(glue_object))
         return glue_object if child_type is None else child_type.read(glue_object)
 
+    def _child_cache_token(self, instance: Any) -> str | None:
+        if self._child_key is None:
+            return None
+        return glue_address.child_key_digest(self._name, self._child_key(instance))
+
+    def _resolve_for_binding(self, instance: Any) -> BaseGlue | None:
+        """Reuse the non-``None`` child initialized during this request when binding slots."""
+        if isinstance(instance, Component):
+            initialized = instance.__dict__.get('_initialized_children')
+            if isinstance(initialized, dict):
+                cached = initialized.get(self._name)
+                cache_token = self._child_cache_token(instance)
+                if (
+                    isinstance(cached, tuple)
+                    and len(cached) == 2
+                    and cached[0] == cache_token
+                    and cached[1] is not None
+                ):
+                    return cached[1]
+        return self._initialize(instance)
+
     def _glue_object(self, instance: Any) -> BaseGlue | None:
         """The child's Glue object, which Glue reads where application code reads the child's value."""
         if not isinstance(instance, Component):
@@ -199,11 +220,7 @@ class _GlueChildDescriptor(_GluePropertyDescriptor):
         # Built by its initializer once per request: a component lives for one request (ADR 049).
         # When ``key=`` is declared, re-initialize if the owner's key value changed mid-call.
         initialized = instance.__dict__.setdefault('_initialized_children', {})
-        cache_token = (
-            None
-            if self._child_key is None
-            else glue_address._child_key_digest(self._name, self._child_key(instance))
-        )
+        cache_token = self._child_cache_token(instance)
         cached = initialized.get(self._name)
         if isinstance(cached, tuple) and len(cached) == 2 and cached[0] == cache_token:
             return cached[1]

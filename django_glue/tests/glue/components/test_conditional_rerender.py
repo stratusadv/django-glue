@@ -393,3 +393,14 @@ def test_adr_044_receiver_omits_html_when_html_hash_matches(mock_request: HttpRe
     sibling_entry = next(item for item in objects if item['address'] == sibling.address)
     assert 'html' not in sibling_entry
     assert 'html_hash' not in sibling_entry
+
+
+def test_direct_render_call_includes_html_hash(mock_request: HttpRequest) -> None:
+    component = Glue.object(mock_request, ConditionalRerenderComponent())
+
+    ctx = call_context(component, 'render')
+    entry, _ = Component.from_attribute_call_resolver_context(ctx).process_attribute_call(ctx)
+
+    match = re.search(r'data-glue-html-hash="([^"]+)"', entry['html'])
+    assert match is not None
+    assert entry['html_hash'] == unescape(match.group(1))

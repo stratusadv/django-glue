@@ -584,4 +584,52 @@ describe('polling ($poll and x-glue-poll)', () => {
         expect(attempts).toBeGreaterThanOrEqual(2)
         expect(consoleWarnings).toEqual([])
     })
+
+    test('x-glue-poll supports comments, multi-statement bodies, and overlap-safe conditional return', async () => {
+        const client = new GlueClient({objects: [componentEntry('stats#test')]})
+        globalThis.Glue = client
+        cleanups.push(() => client.destroy())
+
+        let tickCount = 0
+        client.http.sendAttributeRequest = async () => {
+            tickCount += 1
+            await wait(10)
+            return attributeResponse('stats#test', {result: null, effects: {messages: []}})
+        }
+
+        // Trailing line comment on single expression + multi-statement without leading keyword.
+        document.body.innerHTML = `
+            <div id="a" data-glue-address="stats#test" x-data="{count: 0}" x-glue-poll.20ms.immediate="count++; component.tick() // poll"></div>
+        `
+        client.registerComponentsFromDom(document)
+        const elA = document.getElementById('a')
+        globalThis.Alpine.initTree(elA)
+        await wait(35)
+        elA.remove()
+        await wait(15)
+        expect(tickCount).toBeGreaterThanOrEqual(1)
+
+        // Leading block comment + conditional return preserves in-flight overlap protection.
+        let bActive = 0
+        let bMaxActive = 0
+        let bTickCount = 0
+        client.http.sendAttributeRequest = async () => {
+            bActive += 1
+            bMaxActive = Math.max(bMaxActive, bActive)
+            bTickCount += 1
+            await wait(35)
+            bActive -= 1
+            return attributeResponse('stats#test', {result: null, effects: {messages: []}})
+        }
+        document.body.innerHTML = `
+            <div id="b" data-glue-address="stats#test" x-data="{ready: true}" x-glue-poll.10ms.immediate="/* guard */ if (ready) return component.tick() // done"></div>
+        `
+        client.registerComponentsFromDom(document)
+        const elB = document.getElementById('b')
+        globalThis.Alpine.initTree(elB)
+        await wait(55)
+        elB.remove()
+        expect(bTickCount).toBeGreaterThanOrEqual(1)
+        expect(bMaxActive).toBe(1)
+    })
 })

@@ -41,6 +41,14 @@ function mergeChoiceList(current: GlueChoice[], incoming: GlueChoice[]): GlueCho
     return merged
 }
 
+function unpackChoicePage(
+    result: GlueRelatedModelChoicesResult | null | undefined,
+): {normalized: GlueChoice[]; hasMore: boolean} {
+    const {results = [], has_more = false} = result || {}
+    const normalized = Array.isArray(results) ? results : []
+    return {normalized, hasMore: Boolean(has_more) && normalized.length > 0}
+}
+
 class GlueRelationAttribute extends GlueChoiceAttribute {
     // Static cache tracks loading state only, not data
     static loadingCache = new Map<string, GlueChoicesCache>()
@@ -218,10 +226,9 @@ class GlueRelationAttribute extends GlueChoiceAttribute {
             if (cache.generation !== generation) {
                 return this._choices || []
             }
-            const {results = [], has_more = false} = result || {}
-            const normalized = Array.isArray(results) ? results : []
+            const {normalized, hasMore} = unpackChoicePage(result)
             cache.offset = normalized.length
-            cache.hasMore = Boolean(has_more) && normalized.length > 0
+            cache.hasMore = hasMore
             cache.loaded = true
             if (replace) {
                 this._replaceChoices(normalized)
@@ -250,8 +257,11 @@ class GlueRelationAttribute extends GlueChoiceAttribute {
         const cache = this._getOrCreateCache(this._getChoicesCacheKey())
         cache.fields.add(this)
 
+        if (cache.promise) {
+            return cache.promise
+        }
         if (!cache.loaded) {
-            return cache.promise || this.ensureChoices()
+            return this.ensureChoices()
         }
         if (cache.loadMorePromise) {
             return cache.loadMorePromise
@@ -269,10 +279,9 @@ class GlueRelationAttribute extends GlueChoiceAttribute {
             if (cache.generation !== generation) {
                 return this._choices || []
             }
-            const {results = [], has_more = false} = result || {}
-            const normalized = Array.isArray(results) ? results : []
+            const {normalized, hasMore} = unpackChoicePage(result)
             cache.offset = requestOffset + normalized.length
-            cache.hasMore = Boolean(has_more) && normalized.length > 0
+            cache.hasMore = hasMore
             this._mergeChoices(normalized)
             return this._choices || []
         }).finally(() => {
@@ -298,6 +307,9 @@ class GlueRelationAttribute extends GlueChoiceAttribute {
         if (!query) {
             return this.clearSearch()
         }
+        if (typeof this.owner.foreign_key_choices !== 'function') {
+            return Promise.resolve(this._choices || [])
+        }
 
         this._rememberSelectedChoice()
         this._searchGeneration = (this._searchGeneration || 0) + 1
@@ -307,7 +319,7 @@ class GlueRelationAttribute extends GlueChoiceAttribute {
         this._searchHasMoreChoices = false
         this._searchLoadMorePromise = null
 
-        const searchPromise = this.owner.foreign_key_choices!({
+        const searchPromise = this.owner.foreign_key_choices({
             field_name: this.choice_field || this.name,
             search: query,
         }).then(result => {
@@ -317,11 +329,10 @@ class GlueRelationAttribute extends GlueChoiceAttribute {
             ) {
                 return this._searchChoices || []
             }
-            const {results = [], has_more = false} = result || {}
-            const normalized = Array.isArray(results) ? results : []
+            const {normalized, hasMore} = unpackChoicePage(result)
             this._searchChoices = normalized
             this._searchOffset = normalized.length
-            this._searchHasMoreChoices = Boolean(has_more) && normalized.length > 0
+            this._searchHasMoreChoices = hasMore
             return this._searchChoices
         }).finally(() => {
             if (this._searchPromise === searchPromise) {
@@ -361,11 +372,10 @@ class GlueRelationAttribute extends GlueChoiceAttribute {
             ) {
                 return this.choices
             }
-            const {results = [], has_more = false} = result || {}
-            const normalized = Array.isArray(results) ? results : []
+            const {normalized, hasMore} = unpackChoicePage(result)
             this._searchChoices = mergeChoiceList(this._searchChoices || [], normalized)
             this._searchOffset = requestOffset + normalized.length
-            this._searchHasMoreChoices = Boolean(has_more) && normalized.length > 0
+            this._searchHasMoreChoices = hasMore
             return this._searchChoices
         }).finally(() => {
             if (this._searchLoadMorePromise === request) {
@@ -400,6 +410,12 @@ class GlueRelationAttribute extends GlueChoiceAttribute {
         if (selectedChoice) {
             this._retainedSelectedChoice = selectedChoice
         }
+    }
+
+    _dispose(): void {
+        if (!this.owner?._record) return
+        const cache = GlueRelationAttribute.loadingCache.get(this._getChoicesCacheKey())
+        cache?.fields.delete(this)
     }
 
     _getChoicesCacheKey(): string {

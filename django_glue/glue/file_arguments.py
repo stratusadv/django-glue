@@ -3,16 +3,11 @@ from __future__ import annotations
 import collections.abc
 from dataclasses import dataclass
 from types import NoneType, UnionType
-from typing import TYPE_CHECKING, Annotated, Any, Mapping, Sequence, Union, get_args, get_origin
+from typing import Annotated, Any, Mapping, Sequence, Union, get_args, get_origin
 
 from django.core.files.uploadedfile import UploadedFile
 
 from django_glue.exceptions import GlueRequestError, GlueRequestErrorCode
-
-if TYPE_CHECKING:
-    from django.core.files.uploadedfile import UploadedFile as _UploadedFile
-
-    _ = _UploadedFile
 
 CALL_KWARGS_FILE_PREFIX = 'call_kwargs.'
 
@@ -52,17 +47,20 @@ class FileArgumentSpec:
         target callable's default value takes effect.
         """
         if argument_name in supplied:
-            if supplied[argument_name] is not None:
+            if supplied[argument_name] is None:
+                if self.is_nullable:
+                    return True, None
                 raise GlueRequestError(
                     code=GlueRequestErrorCode.INVALID_KWARGS,
-                    message='File argument must be uploaded as multipart file data.',
+                    message='File argument cannot be null.',
                     details={'attribute': attribute_path, 'argument': argument_name},
                 )
-            if self.is_nullable:
-                return True, None
+            if self.is_list and supplied[argument_name] == [] and not files:
+                value: Any = () if self.container_type is tuple else []
+                return True, value
             raise GlueRequestError(
                 code=GlueRequestErrorCode.INVALID_KWARGS,
-                message='File argument cannot be null.',
+                message='File argument must be uploaded as multipart file data.',
                 details={'attribute': attribute_path, 'argument': argument_name},
             )
 

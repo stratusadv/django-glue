@@ -48,7 +48,7 @@ def _normalize_child_key(value: Any) -> Any:
     return value
 
 
-def _child_key_digest(path: str, key: Any) -> str:
+def child_key_digest(path: str, key: Any) -> str:
     encoded = json.dumps(
         _normalize_child_key(key),
         sort_keys=True,
@@ -60,7 +60,7 @@ def _child_key_digest(path: str, key: Any) -> str:
 
 def keyed_child(owner_address: str, path: str, key: Any) -> str:
     """Address of a keyed child slot beneath its owner: ``owner["k<hash>:path"]``."""
-    return item(owner_address, f'"k{_child_key_digest(path, key)}:{path}"')
+    return item(owner_address, f'"k{child_key_digest(path, key)}:{path}"')
 
 
 def item(collection_address: str, key: str) -> str:
@@ -81,7 +81,7 @@ def replaced_child(owner_address: str, path: str, *, key: Any = _NO_KEY) -> str:
     """Address of a replaced child slot beneath its owner."""
     if key is _NO_KEY:
         return item(owner_address, f'"r{token_hex(8)}:{path}"')
-    return item(owner_address, f'"r{token_hex(8)}:k{_child_key_digest(path, key)}:{path}"')
+    return item(owner_address, f'"r{token_hex(8)}:k{child_key_digest(path, key)}:{path}"')
 
 
 def matches_child_key(
@@ -93,7 +93,7 @@ def matches_child_key(
     """Whether ``live_address`` matches the expected keyed slot for ``(owner_address, path, key)``."""
     if not live_address:
         return False
-    digest = _child_key_digest(path, key)
+    digest = child_key_digest(path, key)
     if live_address == item(owner_address, f'"k{digest}:{path}"'):
         return True
     prefix = f'{owner_address}["r'

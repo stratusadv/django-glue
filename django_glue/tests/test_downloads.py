@@ -230,3 +230,8 @@ def test_resolver_emits_url_download_in_effects_and_omits_when_absent(
     plain_entry = _call_component(request_factory, component, 'plain_call')
     assert plain_entry['result'] == 'ok'
     assert 'download' not in plain_entry['effects']
+
+
+def test_download_response_rejects_backslash_url() -> None:
+    with pytest.raises(ValueError, match='relative path'):
+        GlueDownloadResponse(url='/\\evil.com', filename='bad.txt')

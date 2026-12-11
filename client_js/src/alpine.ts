@@ -32,6 +32,24 @@ function parsePollIntervalMs(modifiers: string[]): number {
     return 2000
 }
 
+function wrapPollExpression(expression: string): string {
+    const trimmed = expression.trim()
+    if (!trimmed) return ''
+    const exprCandidate = trimmed.replace(/;+\s*$/, '')
+    if (exprCandidate) {
+        const asExpression = `({ __gluePollResult: (\n${exprCandidate}\n) })`
+        try {
+            // Validate once at directive setup so multi-statement bodies or
+            // leading statements fall back to the async block wrapper.
+            new Function(`return ${asExpression}`)
+            return asExpression
+        } catch {
+            // Fall through to async block wrapper below.
+        }
+    }
+    return `({ __gluePollResult: (async () => {\n${trimmed}\n})() })`
+}
+
 Alpine.directive('glue-poll', (element, {modifiers, expression}, {evaluateLater, cleanup}) => {
     const proxy = globalThis.Glue?.from(element) as BaseGlueProxy | null | undefined
     if (!proxy) return
@@ -53,12 +71,7 @@ Alpine.directive('glue-poll', (element, {modifiers, expression}, {evaluateLater,
         observer.observe(element)
     }
 
-    const trimmed = expression.trim()
-    const wrappedExpression = trimmed
-        ? (/^[\n\s]*(?:if\s*\(|let\b|const\b|var\b|for\b|while\b|try\b)/.test(trimmed)
-            ? `({ __gluePollResult: (async () => { ${trimmed} })() })`
-            : `({ __gluePollResult: (${trimmed.replace(/;+$/, '')}) })`)
-        : ''
+    const wrappedExpression = wrapPollExpression(expression)
     const evaluate = wrappedExpression ? evaluateLater<{__gluePollResult?: unknown}>(wrappedExpression) : null
     const run = evaluate
         ? ({silent: runSilent}: {silent: boolean}) => new Promise<void>((resolve, reject) => {

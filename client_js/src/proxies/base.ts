@@ -309,6 +309,12 @@ class BaseGlueProxy implements GlueRecordProxy {
     }
 
     _onDispose(): void {
+        const valueAttributes = (
+            this as BaseGlueProxy & {_valueAttributes?: Record<string, {_dispose?: () => void}>}
+        )._valueAttributes
+        if (valueAttributes) {
+            Object.values(valueAttributes).forEach(attribute => attribute?._dispose?.())
+        }
         this._eventListeners.clear()
         this._messageHandlers.clear()
         this._errorHandlers.clear()
@@ -662,6 +668,7 @@ class BaseGlueProxy implements GlueRecordProxy {
         this._record.stale = true
         try {
             const ownerCapture = ownerRecord.captureRequest()
+            ownerCapture.updates = {}
             const response = await this._http.sendAttributeRequest({
                 address: owner.address,
                 policyToken: ownerRecord.policyToken,

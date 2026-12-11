@@ -571,6 +571,8 @@ class Component(BaseGlue):
         if call_context.target_attribute_name is None:
             introduced = self._with_submitted_entries(introduced)
         if 'html' in entry:
+            if self._last_render_html_hash is not None:
+                entry['html_hash'] = self._last_render_html_hash
             return entry, introduced
 
         # The browser is leaving the page, so nothing on it needs to match the component (ADR 037).

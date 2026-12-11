@@ -163,11 +163,12 @@ def _validate_download_url(url: str) -> str:
         or not url
         or not url.startswith('/')
         or url.startswith('//')
+        or '\\' in url
         or _has_control_chars(url)
     ):
         msg = (
             'Download url must be a relative path starting with a single "/" '
-            'and containing no control characters.'
+            'and containing no backslashes or control characters.'
         )
         raise ValueError(msg)
     return url

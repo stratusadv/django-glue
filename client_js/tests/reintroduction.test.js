@@ -204,4 +204,65 @@ describe('child reintroduction after policy expiry', () => {
         expect(error?.code).toBe('policy_expired')
         expect(error.owner).toBeNull()
     })
+
+    test('reintroducing an expired child preserves unsaved edits on its owner proxy', async () => {
+        const client = new GlueClient({objects: [
+            createEntry({
+                policy: {
+                    ...ownerPolicy,
+                    attributes: ['title', 'save'],
+                    state_snapshot: {title: 'Saved Title'},
+                },
+                staticData: {
+                    value_attributes: {title: {value_path: 'title', editable: true}},
+                    children: {entry_form: {kind: 'form', nullable: false}},
+                    callables: {save: {allowed_arguments: []}},
+                },
+            }),
+            formEntry(),
+        ]})
+        globalThis.Glue = client
+        const dashboard = client.dashboard
+        const form = dashboard.entry_form
+
+        // Make an unsaved edit on the owner AND on the expired child.
+        dashboard.title = 'Unsaved Owner Draft'
+        form.name = 'Child Draft'
+
+        const repairToken = createPolicyToken({...formPolicy, address: 'dashboard#test.entry_form'})
+        let expiredOnce = false
+        const ownerRequests = []
+        client.http.sendAttributeRequest = async request => {
+            if (request.address === 'dashboard#test') {
+                ownerRequests.push(request)
+                return {data: {objects: [
+                    {address: 'dashboard#test'},
+                    reintroducedFormEntry(repairToken),
+                ]}}
+            }
+            if (!expiredOnce) {
+                expiredOnce = true
+                return {data: {objects: [{
+                    address: 'dashboard#test.entry_form',
+                    error: {code: 'policy_expired', message: 'policy expired'},
+                }]}}
+            }
+            return {data: {objects: [{
+                address: 'dashboard#test.entry_form',
+                policy_token: createPolicyToken({
+                    ...formPolicy,
+                    address: 'dashboard#test.entry_form',
+                    state_snapshot: {name: 'Child Draft'},
+                }),
+                result: {valid: true},
+            }]}}
+        }
+
+        await form.validate()
+
+        expect(ownerRequests).toHaveLength(1)
+        expect(ownerRequests[0].updates).toEqual({})
+        expect(dashboard.title).toBe('Unsaved Owner Draft')
+        expect(form.name).toBe('Child Draft')
+    })
 })

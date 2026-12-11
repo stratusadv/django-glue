@@ -4056,6 +4056,24 @@ ${expression ? 'Expression: "' + expression + `"
     }
     return 2000;
   }
+  function wrapPollExpression(expression) {
+    const trimmed = expression.trim();
+    if (!trimmed)
+      return "";
+    const exprCandidate = trimmed.replace(/;+\s*$/, "");
+    if (exprCandidate) {
+      const asExpression = `({ __gluePollResult: (
+${exprCandidate}
+) })`;
+      try {
+        new Function(`return ${asExpression}`);
+        return asExpression;
+      } catch {}
+    }
+    return `({ __gluePollResult: (async () => {
+${trimmed}
+})() })`;
+  }
   module_default.directive("glue-poll", (element, { modifiers, expression }, { evaluateLater, cleanup }) => {
     const proxy = globalThis.Glue?.from(element);
     if (!proxy)
@@ -4075,8 +4093,7 @@ ${expression ? 'Expression: "' + expression + `"
       });
       observer.observe(element);
     }
-    const trimmed = expression.trim();
-    const wrappedExpression = trimmed ? /^[\n\s]*(?:if\s*\(|let\b|const\b|var\b|for\b|while\b|try\b)/.test(trimmed) ? `({ __gluePollResult: (async () => { ${trimmed} })() })` : `({ __gluePollResult: (${trimmed.replace(/;+$/, "")}) })` : "";
+    const wrappedExpression = wrapPollExpression(expression);
     const evaluate = wrappedExpression ? evaluateLater(wrappedExpression) : null;
     const run = evaluate ? ({ silent: runSilent }) => new Promise((resolve, reject) => {
       const invoke = () => evaluate((wrapper) => {
@@ -4458,6 +4475,10 @@ ${expression ? 'Expression: "' + expression + `"
       throw new GlueProxyError(`Cross-origin URL "${url}" is not allowed.`);
     }
   }
+  function resolveDownloadFilename(url, response, explicitFilename) {
+    const headerFilename = parseContentDispositionFilename(response.httpResponse.headers.get("Content-Disposition"));
+    return explicitFilename || headerFilename || filenameFromUrl(url) || "download";
+  }
   function triggerBlobDownload(blob, filename = "download") {
     if (typeof document === "undefined" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
       return;
@@ -4832,8 +4853,7 @@ ${expression ? 'Expression: "' + expression + `"
       const { filename: explicitFilename, ...requestOptions } = options;
       const response = await this.getBlob(url, requestOptions);
       const blob = response.data;
-      const headerFilename = parseContentDispositionFilename(response.httpResponse.headers.get("Content-Disposition"));
-      const filename = explicitFilename || headerFilename || filenameFromUrl(url) || "download";
+      const filename = resolveDownloadFilename(url, response, explicitFilename);
       this.triggerBlobDownload(blob, filename);
       return { blob, filename, response };
     }
@@ -4957,6 +4977,9 @@ ${expression ? 'Expression: "' + expression + `"
           return value.toISOString();
         }
         if (isFileValue(value)) {
+          if (value instanceof FileList && value.length === 0) {
+            return [];
+          }
           files[key] = value;
           return;
         }
@@ -5334,6 +5357,10 @@ ${expression ? 'Expression: "' + expression + `"
       return () => listeners.delete(callback);
     }
     _onDispose() {
+      const valueAttributes = this._valueAttributes;
+      if (valueAttributes) {
+        Object.values(valueAttributes).forEach((attribute) => attribute?._dispose?.());
+      }
       this._eventListeners.clear();
       this._messageHandlers.clear();
       this._errorHandlers.clear();
@@ -5600,6 +5627,7 @@ ${expression ? 'Expression: "' + expression + `"
       this._record.stale = true;
       try {
         const ownerCapture = ownerRecord.captureRequest();
+        ownerCapture.updates = {};
         const response = await this._http.sendAttributeRequest({
           address: owner.address,
           policyToken: ownerRecord.policyToken,
@@ -6940,6 +6968,7 @@ ${expression ? 'Expression: "' + expression + `"
     get errorText() {
       return this.errors.join(", ");
     }
+    _dispose() {}
     updatePresentation(presentation = {}) {
       const members = this;
       for (const key of this._presentationKeys || [])
@@ -7047,6 +7076,11 @@ ${expression ? 'Expression: "' + expression + `"
       }
     });
     return merged;
+  }
+  function unpackChoicePage(result) {
+    const { results = [], has_more = false } = result || {};
+    const normalized = Array.isArray(results) ? results : [];
+    return { normalized, hasMore: Boolean(has_more) && normalized.length > 0 };
   }
 
   class GlueRelationAttribute extends choice_default {
@@ -7166,10 +7200,9 @@ ${expression ? 'Expression: "' + expression + `"
         if (cache.generation !== generation) {
           return this._choices || [];
         }
-        const { results = [], has_more = false } = result || {};
-        const normalized = Array.isArray(results) ? results : [];
+        const { normalized, hasMore } = unpackChoicePage(result);
         cache.offset = normalized.length;
-        cache.hasMore = Boolean(has_more) && normalized.length > 0;
+        cache.hasMore = hasMore;
         cache.loaded = true;
         if (replace) {
           this._replaceChoices(normalized);
@@ -7194,8 +7227,11 @@ ${expression ? 'Expression: "' + expression + `"
       }
       const cache = this._getOrCreateCache(this._getChoicesCacheKey());
       cache.fields.add(this);
+      if (cache.promise) {
+        return cache.promise;
+      }
       if (!cache.loaded) {
-        return cache.promise || this.ensureChoices();
+        return this.ensureChoices();
       }
       if (cache.loadMorePromise) {
         return cache.loadMorePromise;
@@ -7212,10 +7248,9 @@ ${expression ? 'Expression: "' + expression + `"
         if (cache.generation !== generation) {
           return this._choices || [];
         }
-        const { results = [], has_more = false } = result || {};
-        const normalized = Array.isArray(results) ? results : [];
+        const { normalized, hasMore } = unpackChoicePage(result);
         cache.offset = requestOffset + normalized.length;
-        cache.hasMore = Boolean(has_more) && normalized.length > 0;
+        cache.hasMore = hasMore;
         this._mergeChoices(normalized);
         return this._choices || [];
       }).finally(() => {
@@ -7232,6 +7267,9 @@ ${expression ? 'Expression: "' + expression + `"
       if (!query) {
         return this.clearSearch();
       }
+      if (typeof this.owner.foreign_key_choices !== "function") {
+        return Promise.resolve(this._choices || []);
+      }
       this._rememberSelectedChoice();
       this._searchGeneration = (this._searchGeneration || 0) + 1;
       const searchGeneration = this._searchGeneration;
@@ -7246,11 +7284,10 @@ ${expression ? 'Expression: "' + expression + `"
         if (searchGeneration !== this._searchGeneration || query !== this._searchQuery) {
           return this._searchChoices || [];
         }
-        const { results = [], has_more = false } = result || {};
-        const normalized = Array.isArray(results) ? results : [];
+        const { normalized, hasMore } = unpackChoicePage(result);
         this._searchChoices = normalized;
         this._searchOffset = normalized.length;
-        this._searchHasMoreChoices = Boolean(has_more) && normalized.length > 0;
+        this._searchHasMoreChoices = hasMore;
         return this._searchChoices;
       }).finally(() => {
         if (this._searchPromise === searchPromise) {
@@ -7284,11 +7321,10 @@ ${expression ? 'Expression: "' + expression + `"
         if (searchGeneration !== this._searchGeneration || query !== this._searchQuery) {
           return this.choices;
         }
-        const { results = [], has_more = false } = result || {};
-        const normalized = Array.isArray(results) ? results : [];
+        const { normalized, hasMore } = unpackChoicePage(result);
         this._searchChoices = mergeChoiceList(this._searchChoices || [], normalized);
         this._searchOffset = requestOffset + normalized.length;
-        this._searchHasMoreChoices = Boolean(has_more) && normalized.length > 0;
+        this._searchHasMoreChoices = hasMore;
         return this._searchChoices;
       }).finally(() => {
         if (this._searchLoadMorePromise === request) {
@@ -7314,6 +7350,12 @@ ${expression ? 'Expression: "' + expression + `"
       if (selectedChoice) {
         this._retainedSelectedChoice = selectedChoice;
       }
+    }
+    _dispose() {
+      if (!this.owner?._record)
+        return;
+      const cache = GlueRelationAttribute.loadingCache.get(this._getChoicesCacheKey());
+      cache?.fields.delete(this);
     }
     _getChoicesCacheKey() {
       return this.choices_cache_key || [

@@ -404,6 +404,47 @@ def test_resolver_binds_tuple_uploaded_files_as_tuple_and_rejects_null_non_nulla
     assert null_entry['error']['message'] == 'File argument cannot be null.'
 
 
+def test_resolver_accepts_empty_list_for_sequence_and_rejects_invalid_values(
+    request_factory: RequestFactory,
+    mock_request: Any,
+) -> None:
+    component = Glue.object(mock_request, FileUploadComponent(access=GlueAccess.CHANGE))
+
+    empty_list_entry = _post_call(
+        request_factory,
+        component,
+        'upload_many',
+        kwargs={'files': []},
+    )
+    assert empty_list_entry['result'] == []
+
+    empty_tuple_entry = _post_call(
+        request_factory,
+        component,
+        'upload_tuple',
+        kwargs={'files': []},
+    )
+    assert empty_tuple_entry['result'] == {'type': 'tuple', 'names': []}
+
+    non_empty_json_entry = _post_call(
+        request_factory,
+        component,
+        'upload_many',
+        kwargs={'files': ['not-a-file']},
+    )
+    assert non_empty_json_entry['error']['code'] == 'invalid_kwargs'
+    assert non_empty_json_entry['error']['message'] == 'File argument must be uploaded as multipart file data.'
+
+    single_empty_entry = _post_call(
+        request_factory,
+        component,
+        'upload_single',
+        kwargs={'file': []},
+    )
+    assert single_empty_entry['error']['code'] == 'invalid_kwargs'
+    assert single_empty_entry['error']['message'] == 'File argument must be uploaded as multipart file data.'
+
+
 def test_collector_rejects_fixed_tuple_uploaded_file_annotation() -> None:
     class FixedTupleFileGlue(BaseGlue):
         namespace = 'fixedTupleFileProbe'

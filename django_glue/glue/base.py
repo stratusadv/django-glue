@@ -774,7 +774,11 @@ class BaseGlue(ABC):
             return self._serialized_child_entries()
         if not reintroduce:
             return []
-        reintroduced_addresses = {policy.children[path] for path in reintroduce}
+        reintroduced_addresses = {
+            policy.children[path]
+            for path in reintroduce
+            if path in policy.children
+        }
         return [
             child_entry
             for child_entry in self._serialized_child_entries()

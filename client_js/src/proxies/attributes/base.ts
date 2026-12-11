@@ -78,6 +78,8 @@ class GlueValueAttribute {
         return this.errors.join(', ')
     }
 
+    _dispose(): void {}
+
     // Server presentation lands as plain data properties and never writes
     // through or shadows a member the attribute class defines (errors,
     // choices, value...): those own client-side state that a refresh must not

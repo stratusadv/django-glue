@@ -59,8 +59,7 @@
 ### Deprecations
 
 - Replaced `submit` with `includeChanges` on `$refresh()`, `$poll()`, and
-  `Glue.refreshAll()` (`submit` remains supported with a one-time deprecation
-  warning).
+  `Glue.refreshAll()` (`submit` remains supported with a deprecation warning).
 - `Glue.config.http.beforeRequest` supersedes `Glue.config.configureRequest`.
 
 ## v1.6.2

@@ -596,3 +596,105 @@ def test_keyed_child_auto_replaces_on_key_change_without_replace_child_and_suppo
     assert {e['address'] for e in switch_payload['objects'][1:]} >= {linear_addr}
     assert reset_addr not in {e['address'] for e in switch_payload['objects'][1:]}
 
+
+def test_keyed_and_replaced_child_initialized_once_and_nullable_teardown(
+    request_factory: Any,
+    mock_request: HttpRequest,
+) -> None:
+    import json
+    from django_glue.resolver.attribute_call.resolver import GlueAttributeCallResolver
+
+    class SingleInitHost(ReplaceableChildrenHost):
+        platform: str = Glue.attr('slack')
+        init_count = 0
+
+        @Glue.child(key='platform')
+        def config_form(self) -> NoteForm:
+            type(self).init_count += 1
+            return NoteForm(initial={'title': f'Form:{self.platform}'})
+
+        @Glue.attr(required_access=Glue.Access.CHANGE)
+        def switch_and_error(self, platform: str) -> str:
+            self.platform = platform
+            self.config_form.add_error('title', 'Validated once')
+            return str(self.config_form.errors.get('title'))
+
+        @Glue.attr(required_access=Glue.Access.CHANGE)
+        def reset_and_error(self) -> str:
+            self.replace_child('config_form')
+            self.config_form.add_error('title', 'Replaced error')
+            return str(self.config_form.errors.get('title'))
+
+        @Glue.attr(required_access=Glue.Access.CHANGE)
+        def drop_optional(self) -> bool:
+            # Read while live, then disable nullable child -> must tear down in _bind_children.
+            _ = self.optional_contact
+            self.show_optional = False
+            return True
+
+    def post_call(target_entry: dict[str, Any]) -> dict[str, Any]:
+        req = request_factory.post(
+            '/__dg__/callable_attribute/',
+            data={'objects': json.dumps([target_entry])},
+        )
+        req.session = mock_request.session
+        resp = GlueAttributeCallResolver.as_view()(req)
+        assert resp.status_code == 200
+        return json.loads(resp.content)
+
+    host = Glue.object(mock_request, SingleInitHost(access=Glue.Access.CHANGE))
+    tokens = _child_tokens(host)
+
+    # 1) Key change + add_error runs config_form factory once and preserves errors on wire.
+    SingleInitHost.init_count = 0
+    switch_payload = post_call({
+        'address': host.address,
+        'policy_token': host.policy.token,
+        'updates': {},
+        'call': {'attribute': 'switch_and_error', 'kwargs': {'platform': 'github'}},
+    })
+    assert SingleInitHost.init_count == 1
+    host_entry = switch_payload['objects'][0]
+    github_addr = GluePolicy.from_token(host_entry['policy_token']).children['config_form']
+    github_entry = next(e for e in switch_payload['objects'] if e['address'] == github_addr)
+    assert github_entry['computed_data']['value_attributes']['title']['errors'] == ['Validated once']
+
+    # 2) replace_child + add_error runs factory once and preserves errors on wire.
+    SingleInitHost.init_count = 0
+    reset_payload = post_call({
+        'address': host.address,
+        'policy_token': host_entry['policy_token'],
+        'updates': {},
+        'call': {'attribute': 'reset_and_error', 'kwargs': {}},
+    })
+    assert SingleInitHost.init_count == 1
+    reset_entry = reset_payload['objects'][0]
+    reset_addr = GluePolicy.from_token(reset_entry['policy_token']).children['config_form']
+    reset_child_entry = next(e for e in reset_payload['objects'] if e['address'] == reset_addr)
+    assert reset_child_entry['computed_data']['value_attributes']['title']['errors'] == ['Replaced error']
+
+    # 3) Nullable child read then disabled mid-call still tears down cleanly.
+    drop_payload = post_call({
+        'address': host.address,
+        'policy_token': reset_entry['policy_token'],
+        'updates': {},
+        'call': {'attribute': 'drop_optional', 'kwargs': {}},
+        'child_submissions': {
+            'optional_contact': {
+                'policy_token': tokens[host.policy.children['optional_contact']],
+                'updates': {},
+            },
+        },
+    })
+    drop_children = GluePolicy.from_token(drop_payload['objects'][0]['policy_token']).children
+    assert 'optional_contact' not in drop_children
+
+    # 4) reintroduce naming a None nullable slot must not raise KeyError (returns 200).
+    reintroduce_none = post_call({
+        'address': host.address,
+        'policy_token': drop_payload['objects'][0]['policy_token'],
+        'updates': {},
+        'reintroduce': ['optional_contact'],
+    })
+    assert len(reintroduce_none['objects']) == 1
+

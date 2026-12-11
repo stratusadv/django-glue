@@ -749,4 +749,74 @@ describe('field-backed proxy facades', () => {
             document.body.innerHTML = ''
         }
     })
+
+    test('disposing a proxy removes relation attributes from loadingCache, loadMoreChoices joins in-flight reloadChoices, and searchChoices guards missing callable', async () => {
+        GlueRelationAttribute.loadingCache.clear()
+        const manifest = createEntry({
+            policy: {
+                name: 'ephemeral_gorilla',
+                address: 'ephemeral_gorilla#test',
+                state_snapshot: {skill: null},
+                attributes: ['skill', 'foreign_key_choices'],
+            },
+            staticData: {
+                value_attributes: {skill: {
+                    value_path: 'skill', type: 'ModelChoiceField', editable: true,
+                    choice_model_path: 'app.Skill', choices_cache_key: 'dispose-and-reload-cache',
+                }},
+                callables: {foreign_key_choices: {allowed_arguments: ['field_name', 'offset']}},
+            },
+        })
+        const client = new GlueClient({objects: [manifest]})
+        const proxy = client.model.ephemeral_gorilla
+        const field = proxy.$fields.skill
+
+        let resolveInitial
+        let resolveReload
+        const calls = []
+        client.http.sendAttributeRequest = req => {
+            calls.push(req.kwargs)
+            return new Promise(resolve => {
+                if (calls.length === 1) resolveInitial = resolve
+                else resolveReload = resolve
+            })
+        }
+
+        const initialPromise = field.ensureChoices()
+        await Promise.resolve()
+        resolveInitial(attributeResponse('ephemeral_gorilla#test', {
+            result: {results: [{value: 1, label: 'Signing'}], has_more: true},
+        }))
+        await initialPromise
+        expect(GlueRelationAttribute.loadingCache.get('dispose-and-reload-cache').fields.size).toBe(1)
+
+        // Calling loadMoreChoices while reloadChoices is in flight joins reloadChoices instead of using stale offset.
+        const reloadPromise = field.reloadChoices()
+        const loadMoreDuringReload = field.loadMoreChoices()
+        await Promise.resolve()
+        expect(calls).toHaveLength(2)
+        expect(calls[1]).toEqual({field_name: 'skill'})
+        resolveReload(attributeResponse('ephemeral_gorilla#test', {
+            result: {results: [{value: 2, label: 'Painting'}], has_more: false},
+        }))
+        await Promise.all([reloadPromise, loadMoreDuringReload])
+        expect(field.choices).toEqual([{value: 2, label: 'Painting'}])
+
+        // Disposing the proxy unsubscribes the field from static loadingCache without losing cached choices data.
+        proxy.$dispose()
+        expect(GlueRelationAttribute.loadingCache.get('dispose-and-reload-cache').fields.size).toBe(0)
+        expect(GlueRelationAttribute.loadingCache.get('dispose-and-reload-cache').choices).toEqual([
+            {value: 2, label: 'Painting'},
+        ])
+
+        // Relation field without foreign_key_choices callable handles searchChoices safely.
+        const noCallableClient = new GlueClient({objects: [createEntry({
+            policy: {name: 'no_cb', address: 'no_cb#test', state_snapshot: {skill: null}, attributes: ['skill']},
+            staticData: {
+                value_attributes: {skill: {value_path: 'skill', type: 'ModelChoiceField', editable: true, choice_model_path: 'app.Skill'}},
+                callables: {},
+            },
+        })]})
+        expect(await noCallableClient.model.no_cb.$fields.skill.searchChoices('climb')).toEqual([])
+    })
 })

@@ -1972,6 +1972,8 @@ Response:
 }
 ```
 
+On the wire, `effects.download` is omitted when absent (matching `redirect` and `dispose`).
+
 Mounted component request entries may also carry `html_hash`, causing the server
 to omit `html` when the re-rendered template digest is unchanged and no new
 children were introduced (and send `html_hash` alongside `html` when changed).

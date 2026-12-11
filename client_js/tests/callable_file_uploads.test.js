@@ -171,4 +171,30 @@ describe('Callable file uploads, htmlHash, and dynamic GlueRequestBatch', () => 
             },
         })
     })
+
+    test('serializes an empty FileList as [] in call.kwargs without attaching files', async () => {
+        const calls = mockOperationFetch()
+        const http = new GlueHttp(new GlueConfig())
+
+        class MockFileList {}
+        const emptyFiles = new MockFileList()
+        emptyFiles.length = 0
+
+        const previousFileList = global.FileList
+        global.FileList = MockFileList
+        try {
+            await http.sendAttributeRequest({
+                address: 'comp#1',
+                policyToken: 'token-1',
+                attribute: 'attach',
+                kwargs: {uploads: emptyFiles},
+            })
+
+            const body = calls[0].options.body
+            expect(body.getAll('call_kwargs.uploads')).toHaveLength(0)
+            expect(JSON.parse(body.get('objects'))[0].call.kwargs).toEqual({uploads: []})
+        } finally {
+            global.FileList = previousFileList
+        }
+    })
 })

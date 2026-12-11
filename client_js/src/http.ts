@@ -10,8 +10,7 @@ import type {
 import {
     assertSameOriginUrl,
     base64ToBlob,
-    filenameFromUrl,
-    parseContentDispositionFilename,
+    resolveDownloadFilename,
     triggerBlobDownload,
 } from "./downloads"
 import type { GlueDownloadOptions, GlueDownloadResult } from "./downloads"
@@ -447,10 +446,7 @@ class GlueHttp {
         const { filename: explicitFilename, ...requestOptions } = options
         const response = await this.getBlob(url, requestOptions)
         const blob = response.data as Blob
-        const headerFilename = parseContentDispositionFilename(
-            response.httpResponse.headers.get('Content-Disposition'),
-        )
-        const filename = explicitFilename || headerFilename || filenameFromUrl(url) || 'download'
+        const filename = resolveDownloadFilename(url, response, explicitFilename)
         this.triggerBlobDownload(blob, filename)
         return { blob, filename, response }
     }
@@ -588,6 +584,9 @@ class GlueHttp {
             }
 
             if (isFileValue(value)) {
+                if (value instanceof FileList && value.length === 0) {
+                    return []
+                }
                 files[key] = value
                 return undefined
             }
