@@ -1,0 +1,12 @@
+<section data-testid="reactive-child-host">
+    <div data-testid="child-swaps" x-text="component.swaps"></div>
+    <input data-testid="child-name-input" x-model="component.child_form.name">
+    <div data-testid="child-name-text" x-text="component.child_form.name"></div>
+    <button type="button" @click="await component.swap_child({label: 'v2'})">Swap Child</button>
+
+    <div data-testid="keyed-platform" x-text="component.platform"></div>
+    <input data-testid="keyed-name-input" x-model="component.keyed_form.name">
+    <div data-testid="keyed-name-text" x-text="component.keyed_form.name"></div>
+    <button type="button" @click="component.platform = 'github'; await component.$refresh({includeChanges: true})">Switch Platform</button>
+</section>
+

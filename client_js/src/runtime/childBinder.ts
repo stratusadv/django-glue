@@ -33,7 +33,7 @@ class GlueChildBinder {
             }
             definePath(record.proxy!, path, {
                 get: () => {
-                    const childAddress = record.policy.children?.[path]
+                    const childAddress = record.reactiveChildren[path]
                     if (!childAddress) return null
                     const child = this.registry.getProxy(childAddress)
                     if (child) this._link(child, record, path)

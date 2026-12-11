@@ -395,6 +395,17 @@ reach its fields in the same response. A child the call does not read is not
 reconstructed and not checked. The wire shape and admission rules are in
 `state-model.md` (§Child submissions).
 
+When owner state changes invalidating the structure of a `@Glue.child` slot
+(for example switching to a different dynamic form schema), declare
+`@Glue.child(key=...)` (attribute path, tuple of paths, or callable) for
+automatic key-driven swaps (`owner["k<hash>:path"]`), or call
+`self.replace_child(path)` inside a callable for imperative swaps/resets
+(`owner["r<hex>:path"]` or `owner["r<hex>:k<hash>:path"]`). `_GlueChildDescriptor`
+separates server slot initialization from reading so Glue mints the fresh
+address after the call, skips forwarding stale submissions for that slot, updates
+`record.reactiveChildren` reactively on the client, and disposes the superseded
+child.
+
 A child declared with `Glue.property`, a child with `VIEW` access, a queryset's
 rows and the children of a child are not submitted. A refresh and the
 re-render after a call carry children as a call does
@@ -908,6 +919,20 @@ second. The state model preserves editable values changed after the request was
 sent; morphing preserves the corresponding DOM nodes, Alpine scopes, focus, and
 caret. Neither mechanism substitutes for the other.
 
+Conditional re-rendering and polling build on this boundary:
+
+- Rendered roots carry `data-glue-html-hash` computed from the raw template HTML
+  before root attribute injection. Mounted refreshes and action re-renders send
+  the current `html_hash`; when unchanged and no new children were introduced,
+  the server omits `html`. Callables marked `skip_rerender=True` may request a
+  re-render dynamically via `Component.request_rerender()`.
+- After a component applies updated HTML, it notifies `component.$onRender(cb)`
+  subscribers and dispatches a non-bubbling `glue:rendered` DOM `CustomEvent`
+  on `$el` (omitted when the server skipped sending `html`).
+- `proxy.$poll(intervalMs, options)` and `x-glue-poll` schedule non-overlapping
+  `setTimeout` refreshes with `silent: true` by default, pausing on hidden tab
+  or offline state and catching up on resume.
+
 - A component template has a **single root element**.
 - Subtrees owned by third-party JavaScript (ECharts, flatpickr, Bootstrap
   widgets) opt out with an ignore attribute.
@@ -994,7 +1019,7 @@ Refresh is therefore shared by components, models, forms, querysets, formsets,
 sequences, functions, and custom objects rather than being a component lifecycle
 hook.
 
-`$refresh({submit: true})` additionally admits the address's pending editable
+`$refresh({includeChanges: true})` additionally admits the address's pending editable
 updates before re-deriving. Keeping that opt-in is what makes refresh safe as the
 polling primitive: a polled form must not push a half-typed draft on every tick
 and have each response acknowledge it as canonical. The full contract is in
@@ -1120,7 +1145,9 @@ class (ADR 024, ADR 025, ADR 039): `rerender_on = (OtherComponent.event,
 SomeForm.saved, ...)` re-renders it when any mounted Glue object, a component,
 form, model or queryset, emits one of those events, and
 `@Glue.listener(ChildComponent.event)` runs a method first, for events from its
-component descendants only. Every Glue object's `static_data.event_ids` maps
+component descendants by default (`scope=GlueEventScope.DESCENDANTS`), or across
+mounted siblings anywhere on the page when opted in with
+`scope=GlueEventScope.PAGE` (`static_data.page_listeners`). Every Glue object's `static_data.event_ids` maps
 each event it declares, on its class or an attribute provider's, to the
 event's identity. A component's signed identity records its ancestor chain: the
 component whose template stamped it or whose callable returned it, then that

@@ -10,6 +10,10 @@ DEFAULT_EXCLUDED_MODEL_FIELD_TYPES = frozenset({
 # per query. Also the default for the public Glue.choices(search_limit=...) arg.
 DEFAULT_SEARCH_LIMIT = 25
 
+# Maximum offset a client may request when paginating a searchable Glue.choices()
+# source, bounding SQL OFFSET scan depth for large tables.
+MAX_CHOICE_OFFSET = 1000
+
 # Maximum number of characters and unique whitespace-separated tokens scored per
 # search query, bounding both the SQL parameter size and CASE expression count.
 MAX_SEARCH_LENGTH = 200

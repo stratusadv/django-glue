@@ -2,7 +2,8 @@ from django_glue.shortcuts.glue import Glue
 from django_glue.shortcuts.urls import django_glue_urls
 from django_glue.access import GlueAccess, get_model_access
 from django_glue.exceptions import GlueModelParameterMismatchWarning
-from django_glue.response import GlueResponse
+from django_glue.glue.listener import GlueEventScope
+from django_glue.response import GlueDownloadResponse, GlueResponse
 from django_glue.glue.attributes import GlueAttributeDeclaration
 from django_glue.glue.objects.django.model.object import ALL_FIELDS
 from django_glue.glue.operation import GlueOperation, GlueOperationKind
@@ -18,6 +19,8 @@ __all__ = [
     'Glue',
     'GlueAccess',
     'GlueAttributeDeclaration',
+    'GlueDownloadResponse',
+    'GlueEventScope',
     'GlueModelParameterMismatchWarning',
     'GlueOperation',
     'GlueOperationKind',

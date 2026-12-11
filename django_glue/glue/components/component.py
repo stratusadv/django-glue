@@ -26,13 +26,19 @@ from django_glue.glue.attributes import GlueAttributeDeclaration
 from django_glue.glue.attributes.attribute import GlueAttributeKind, GlueValueRole
 from django_glue.glue.attributes.declaration import _MISSING
 from django_glue.glue.base import BaseGlue
+from django_glue.glue.children import BoundGlueChild
 from django_glue.glue.components.naming import component_name
 from django_glue.glue.components.registry import CAMEL_BOUNDARY, component_registry
-from django_glue.glue.components.root import inject_component_root
+from django_glue.glue.components.root import html_digest, inject_component_root
 from django_glue.glue.components.session import ComponentSession
 from django_glue.glue.context import GlueContextManager
 from django_glue.glue.event import RECEIVE_ATTRIBUTE, GlueEvent, declared_event_identities
-from django_glue.glue.listener import GlueListener, ReceivedEvent, require_declared_events
+from django_glue.glue.listener import (
+    GlueEventScope,
+    GlueListener,
+    ReceivedEvent,
+    require_declared_events,
+)
 from django_glue.glue.model_parameter import ModelParameter
 from django_glue.glue.operation import GlueOperation, GlueOperationKind
 from django_glue.glue.policy import GluePolicy
@@ -40,12 +46,11 @@ from django_glue.resolver.attribute_call.context import AttributeCallRequestCont
 from django_glue.response import GlueResponse, GlueTemplateResponse
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Iterable
 
     from django.http import HttpRequest
 
     from django_glue.serialization import GlueSerializer
-    from django_glue.glue.children import BoundGlueChild
 
 
 class _DefaultFactory:
@@ -105,6 +110,13 @@ def _reactions(component_class: type[Component]) -> dict[str, list[str]]:
         'listeners': sorted({
             identity
             for listener in component_class._glue_listeners.values()
+            if listener.scope is GlueEventScope.DESCENDANTS
+            for identity in listener.event_identities
+        }),
+        'page_listeners': sorted({
+            identity
+            for listener in component_class._glue_listeners.values()
+            if listener.scope is GlueEventScope.PAGE
             for identity in listener.event_identities
         }),
     }
@@ -238,6 +250,8 @@ class Component(BaseGlue):
         self._defer_render = defer_render
         # as_view() sets it before introducing the component; it is not signed (ADR 045).
         self._served_as_view = False
+        self._rerender_requested = False
+        self._last_render_html_hash: str | None = None
         self.context_data: dict[str, Any] = {}
 
         if not self.template:
@@ -356,12 +370,16 @@ class Component(BaseGlue):
         source_policy: GluePolicy,
         identities: Iterable[str],
     ) -> list[str]:
-        """Its ``rerender_on`` events, and its listeners' when a descendant emits them."""
+        """Its ``rerender_on`` and page-scoped listener events, and descendant listeners' when a descendant emits them."""
         reactions = _reactions(component_registry.from_identifier(policy.identity['component_id']))
-        reacting = set(reactions.get('rerender_on', ()))
+        reacting = set(reactions.get('rerender_on', ())) | set(reactions.get('page_listeners', ()))
         if policy.address in source_policy.identity.get('ancestors', ()):
             reacting.update(reactions.get('listeners', ()))
         return [identity for identity in identities if identity in reacting]
+
+    def request_rerender(self) -> None:
+        """Request a re-render after a callable that otherwise skips re-rendering."""
+        self._rerender_requested = True
 
     def get_static_data(self) -> dict[str, Any]:
         """
@@ -464,9 +482,11 @@ class Component(BaseGlue):
         The entries of the children a request introduced, after those of every
         child it read with the user's changes applied, each address once.
         """
+        active_addresses = set(self.policy.children.values())
         submitted = [
             child_entry
             for child in self.__dict__.get('_submitted_children', {}).values()
+            if child.address in active_addresses
             for child_entry in child._submission_entries()
         ]
         addresses = {child_entry['address'] for child_entry in submitted}
@@ -551,41 +571,41 @@ class Component(BaseGlue):
         if call_context.target_attribute_name is None:
             introduced = self._with_submitted_entries(introduced)
         if 'html' in entry:
+            if self._last_render_html_hash is not None:
+                entry['html_hash'] = self._last_render_html_hash
             return entry, introduced
 
         # The browser is leaving the page, so nothing on it needs to match the component (ADR 037).
         if entry.get('effects', {}).get('redirect') is not None:
             return entry, introduced
 
-        attribute_name = call_context.target_attribute_name
-        if attribute_name is not None and 'policy_token' not in entry:
-            attribute = self._bound_attributes[attribute_name].attribute
-            if attribute.skip_rerender or attribute.expected_type is not None:
-                return entry, introduced
+        if self._should_skip_rerender(entry, call_context):
+            return entry, introduced
 
         return self._rerendered(entry, introduced, call_context)
 
-    def _bind_children(
+    def _should_skip_rerender(
         self,
-        *,
-        live_children: Mapping[str, str] | None = None,
-        reintroduce: Iterable[str] = (),
-    ) -> tuple[BoundGlueChild, ...]:
-        """
-        Binding a slot runs its initializer for a new child, which the binder
-        introduces itself. A submitted child is an existing one, already bound,
-        and the child the component's own reads built is never introduced, so
-        both are set aside here (ADR 049).
-        """
-        call_context = self.__dict__.pop('_call_context', None)
-        initialized = self.__dict__.pop('_initialized_children', None)
-        try:
-            return super()._bind_children(live_children=live_children, reintroduce=reintroduce)
-        finally:
-            if call_context is not None:
-                self.__dict__['_call_context'] = call_context
-            if initialized is not None:
-                self.__dict__['_initialized_children'] = initialized
+        entry: dict[str, Any],
+        call_context: AttributeCallRequestContext,
+    ) -> bool:
+        """Whether a callable response can skip the post-call re-render."""
+        attribute_name = call_context.target_attribute_name
+        if attribute_name is None or 'policy_token' in entry or self._rerender_requested:
+            return False
+        if entry.get('effects', {}).get('download') is not None:
+            return True
+        attribute = self._bound_attributes[attribute_name].attribute
+        return attribute.skip_rerender or attribute.expected_type is not None
+
+    def replace_child(self, path: str) -> None:
+        super().replace_child(path)
+        initialized = self.__dict__.get('_initialized_children')
+        if isinstance(initialized, dict):
+            initialized.pop(path, None)
+        submitted = self.__dict__.get('_submitted_children')
+        if isinstance(submitted, dict):
+            submitted.pop(path, None)
 
     def _submitted_child(self, path: str) -> BaseGlue | None:
         """
@@ -598,8 +618,16 @@ class Component(BaseGlue):
         """
         from django_glue.glue.registry import glue_class_registry  # noqa: PLC0415
 
+        if path in self._replaced_children:
+            return None
+
         call_context = self.__dict__.get('_call_context')
         if call_context is None or path not in call_context.child_submissions:
+            return None
+
+        bound = self._bound_attributes.get(path)
+        live_address = call_context.target_glue_policy.children.get(path)
+        if bound is not None and not bound.attribute.matches_child_key(self, live_address):
             return None
 
         submitted = self.__dict__.setdefault('_submitted_children', {})
@@ -656,16 +684,23 @@ class Component(BaseGlue):
         deliveries: list[tuple[GlueListener, ReceivedEvent[Any]]] = []
         rerender = False
         for identity, event, from_descendant in self._admit_received_events(call_context):
-            listeners = [
+            matching = [
                 listener
                 for listener in self._glue_listeners.values()
                 if identity in listener.event_identities
             ]
-            if identity not in rerender_identities:
-                if not listeners:
+            page_matching = [listener for listener in matching if listener.scope is GlueEventScope.PAGE]
+            descendant_matching = [
+                listener for listener in matching if listener.scope is GlueEventScope.DESCENDANTS
+            ]
+            if identity not in rerender_identities and not page_matching:
+                if not descendant_matching:
                     raise GlueRequestError(
                         code=GlueRequestErrorCode.INVALID_KWARGS,
-                        message=f'{type(self).__name__} neither re-renders on nor listens for the delivered event.',
+                        message=(
+                            f'{type(self).__name__} neither re-renders on nor listens for '
+                            'the delivered event.'
+                        ),
                         details={'event': identity},
                     )
                 if not from_descendant:
@@ -675,8 +710,11 @@ class Component(BaseGlue):
                         details={'source': event.source_address},
                     )
             rerender = rerender or identity in rerender_identities
-            if from_descendant:
-                deliveries.extend((listener, event) for listener in listeners)
+            deliveries.extend(
+                (listener, event)
+                for listener in matching
+                if listener.scope is GlueEventScope.PAGE or from_descendant
+            )
 
         policy = call_context.target_glue_policy
         for listener, _event in deliveries:
@@ -697,7 +735,11 @@ class Component(BaseGlue):
                 listener.run(self, event)
 
         entry, introduced = self._run_call(call_context, invoke)
-        rerender = rerender or any(not listener.skip_rerender for listener, _event in deliveries)
+        rerender = (
+            rerender
+            or self._rerender_requested
+            or any(not listener.skip_rerender for listener, _event in deliveries)
+        )
         if 'policy_token' not in entry and not rerender:
             return entry, introduced
         return self._rerendered(entry, introduced, call_context)
@@ -794,6 +836,7 @@ class Component(BaseGlue):
             target_glue_policy=self.policy,
             target_attribute_name='render',
             allow_uploaded_files=False,
+            allow_callable_files=False,
         )
         try:
             fresh = type(self).from_attribute_call_resolver_context(render_context)
@@ -803,6 +846,50 @@ class Component(BaseGlue):
 
         entries[0]['answers'] = {'render': render_entry}
         return [*entries, *render_introduced]
+
+    def _changed_child_paths(self, call_context: AttributeCallRequestContext) -> frozenset[str]:
+        """Slot paths explicitly replaced or rebound to a different child address."""
+        incoming_children = call_context.target_glue_policy.children
+        successor_children = self.policy.children
+        return frozenset(getattr(self, '_replaced_children', ())) | {
+            path
+            for path in (set(incoming_children) | set(successor_children))
+            if incoming_children.get(path) != successor_children.get(path)
+        }
+
+    def _next_render_child_submissions(
+        self,
+        call_context: AttributeCallRequestContext,
+    ) -> dict[str, Any]:
+        """Child submissions passed to the re-render pass after a call (ADR 049)."""
+        changed_paths = self._changed_child_paths(call_context)
+        read_children = self.__dict__.get('_submitted_children', {})
+        successor_children = self.policy.children
+        next_submissions: dict[str, Any] = {}
+
+        incoming_children = call_context.target_glue_policy.children
+        for path, submission in call_context.child_submissions.items():
+            if path in changed_paths or path not in successor_children:
+                continue
+            if incoming_children.get(path) != successor_children[path]:
+                continue
+            next_submissions[path] = submission
+
+        for path, child in read_children.items():
+            if path not in changed_paths and path in successor_children:
+                next_submissions[path] = child._successor_submission()
+
+        for bound_child in self._bound_children:
+            if (
+                bound_child.path in changed_paths
+                and bound_child.glue_object is not None
+                and bound_child.glue_object.access.has_access(GlueAccess.ADD)
+            ):
+                if bound_child.glue_object._address is None:
+                    bound_child.glue_object._address = bound_child.address
+                next_submissions[bound_child.path] = bound_child.glue_object._successor_submission()
+
+        return next_submissions
 
     def _rerendered(
         self,
@@ -820,27 +907,53 @@ class Component(BaseGlue):
         (ADR 049). A child the call read has already answered, so the render's
         rebuilt copy of it does not answer again.
         """
+        changed_paths = self._changed_child_paths(call_context)
         read_children = self.__dict__.get('_submitted_children', {})
         render_context = AttributeCallRequestContext(
             request=call_context.request,
             target_glue_policy=self.policy,
             target_attribute_name='render',
-            child_submissions={
-                **call_context.child_submissions,
-                **{path: child._successor_submission() for path, child in read_children.items()},
-            },
+            child_submissions=self._next_render_child_submissions(call_context),
             allow_uploaded_files=call_context.allow_uploaded_files,
-            suppressed_file_children=call_context.suppressed_file_children | frozenset(read_children),
+            allow_callable_files=False,
+            suppressed_file_children=(
+                call_context.suppressed_file_children | frozenset(read_children) | changed_paths
+            ),
         )
         fresh = type(self).from_attribute_call_resolver_context(render_context)
         fresh._mounted_children = frozenset(call_context.mounted)
+        fresh.__dict__['_bound_children'] = tuple(
+            BoundGlueChild(path=path, address=child_address)
+            for path, child_address in self.policy.children.items()
+        )
         render_entry, render_introduced = fresh.process_attribute_call(render_context)
 
-        entry['html'] = render_entry['html']
+        digest = fresh._last_render_html_hash
+        submitted_addresses = {
+            child_entry['address']
+            for child in fresh.__dict__.get('_submitted_children', {}).values()
+            for child_entry in child._submission_entries()
+        }
+        has_new_introductions = any(
+            child_entry['address'] not in submitted_addresses
+            for child_entry in render_introduced
+        )
+        html_unchanged = (
+            call_context.html_hash is not None
+            and digest is not None
+            and call_context.html_hash == digest
+            and not has_new_introductions
+        )
+        if not html_unchanged:
+            entry['html'] = render_entry['html']
+            if digest is not None:
+                entry['html_hash'] = digest
+
         entry.pop('computed_data', None)
         for key in ('policy_token', 'static_data', 'computed_data'):
             if key in render_entry:
                 entry[key] = render_entry[key]
+
         answered = {child_entry['address'] for child_entry in introduced}
         return entry, [
             *introduced,
@@ -868,10 +981,13 @@ class Component(BaseGlue):
                 MOUNTED_CHILDREN_CONTEXT_KEY: self._mounted_children,
             },
         )
+        digest = html_digest(response.html)
         response.html = inject_component_root(
             response.html,
             self.address,
             self.template,
             [self.entry.model_dump(), *self._serialized_child_entries()],
+            html_hash=digest,
         )
+        self._last_render_html_hash = digest
         return response

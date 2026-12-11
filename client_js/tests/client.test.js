@@ -164,4 +164,25 @@ describe('GlueClient registry', () => {
 
         expect(seen).toEqual([7, 7, 8])
     })
+
+    test('Glue.from accepts a CSS selector as well as an Element and returns null when missing or disposed', () => {
+        const entry = createEntry({
+            policy: {name: 'card_123', namespace: 'component', address: 'card#test', attributes: []},
+            staticData: {value_attributes: {}, callables: {}},
+        })
+        const client = new GlueClient({objects: [entry]})
+        document.body.innerHTML = '<div id="card-root" data-glue-address="card#test"><span id="card-child"></span></div>'
+        const proxy = client.from(document.getElementById('card-root'))
+
+        expect(client.from('#card-root')).toBe(proxy)
+        expect(client.from('#card-child')).toBe(proxy)
+        expect(client.from('#does-not-exist')).toBeNull()
+        expect(client.from('')).toBeNull()
+        expect(client.from('   ')).toBeNull()
+        expect(client.from(null)).toBeNull()
+
+        proxy.$dispose()
+        expect(client.from('#card-root')).toBeNull()
+        client.destroy()
+    })
 })

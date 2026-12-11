@@ -1,5 +1,67 @@
 # Changelog for Django Glue
 
+## v1.7.0
+
+### Features
+
+- **Declarative polling, conditional re-renders, and `$onRender`.**
+  Components and proxies now support `x-glue-poll` (including safe handling of
+  rejected poll promises) and `proxy.$poll(intervalMs, options)`, plus
+  client-level `Glue.poll(intervalMs, target, options)` for proxy iterables or
+  callbacks. Mounted components automatically send `html_hash` so unchanged
+  markup is omitted by the server, `@Glue.attr(skip_rerender=True)` callables
+  can opt back into rendering via `self.request_rerender()`, paused pollers
+  coalesce catch-up ticks into a single `Glue.batch()` when returning online or
+  to a visible tab, and `component.$onRender(cb)` / `@glue:rendered` run after
+  DOM updates.
+- **Reactive loading state and multi-address batching.**
+  Added `Glue.$loading`, `proxy.$loading`, `proxy.$calling.<method>` (including
+  `$refresh` and nested namespaces), the `silent` call option, `Glue.batch()`,
+  and `Glue.refreshAll(proxies, options)` (which joins an open outer
+  `Glue.batch()` when called inside one).
+- **HTTP pipeline, structured transport errors, and reachability.**
+  `Glue.config.http` adds `beforeRequest`, `afterResponse`, and
+  `onRequestError` with `retry()` and `maxRetries`. Transport failures raise
+  `GlueTransportError` subclasses (`GlueNetworkError`, `GlueTimeoutError`, and
+  `isGlueTransportError()`), and `Glue.$online` / `Glue.$offline` plus
+  `Glue.http` (`status`, `online`, `offline`, `lastError`, `ping()`,
+  `onStatusChange()` with `previousStatus`, `onReconnect()`, `autoPing`, and
+  `HEAD /__dg__/callable_attribute/`) expose connection state and automatic
+  recovery probes.
+- **Callable file uploads and binary downloads.**
+  Callables annotated with `UploadedFile`, `UploadedFile | None`,
+  `list[UploadedFile]`, `Sequence[UploadedFile]`, or `tuple[UploadedFile, ...]`
+  receive browser `File` / `Blob` / `FileList` kwargs over multipart form data.
+  Callables can trigger browser downloads by returning `Glue.DownloadResponse`
+  (URL or inline content bounded by `DJANGO_GLUE_MAX_DOWNLOAD_BYTES`), alongside
+  `Glue.http.download()` and `Glue.http.getBlob()`.
+- **Page-scoped component event listeners.**
+  Added `@Glue.listener(..., scope=Glue.EventScope.PAGE)` so sibling components
+  anywhere on the page can react to events in the emitter's call without
+  ancestor nesting.
+- **Keyed and replaceable `@Glue.child` slots.**
+  `@Glue.child(key=...)` (attribute name, dotted path, tuple, or callable) and
+  imperative `self.replace_child('slot_name')` reinitialize a child slot in
+  place, preserve reactive Alpine bindings, and dispose the superseded child.
+- **Messages and multi-subscriber hooks.**
+  `django.contrib.messages` added during non-redirecting calls drain into
+  `effects.messages` alongside `Glue.messages` (`add_message`, `debug`, `info`,
+  `success`, `warning`, `error`), while `Glue.onMessage()` and `Glue.onError()`
+  support multiple subscribers and return unsubscribe functions.
+- **Paginated `Glue.choices()` search.**
+  `Glue.choices()` now supports `offset` and `has_more` with deterministic
+  ordering, backed by `loadMoreChoices()` and `hasMoreChoices` on client
+  relation fields for infinite scrolling.
+- **Selector support in `Glue.from(target)`.**
+  `Glue.from()` now accepts a CSS selector string (such as `Glue.from('#chat')`)
+  in addition to a DOM `Element`.
+
+### Deprecations
+
+- Replaced `submit` with `includeChanges` on `$refresh()`, `$poll()`, and
+  `Glue.refreshAll()` (`submit` remains supported with a deprecation warning).
+- `Glue.config.http.beforeRequest` supersedes `Glue.config.configureRequest`.
+
 ## v1.6.2
 
 ### Changes

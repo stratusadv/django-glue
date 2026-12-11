@@ -36,6 +36,7 @@ class GlueChildBinder:
         *,
         live_children: Mapping[str, str] | None = None,
         reintroduce: Iterable[str] = (),
+        replaced: Iterable[str] = (),
     ) -> tuple[BoundGlueChild, ...]:
         if not self.owner.is_bound:
             msg = f"Cannot bind children for unbound Glue object '{self.owner.name}'."
@@ -43,6 +44,7 @@ class GlueChildBinder:
 
         live_children = live_children or {}
         reintroduce = frozenset(reintroduce)
+        replaced = frozenset(replaced)
         return tuple(
             child
             for bound in self.attribute_registry.bind(self.owner)
@@ -51,6 +53,7 @@ class GlueChildBinder:
                 bound,
                 live_address=live_children.get(bound.attribute.path),
                 reintroduce=bound.attribute.path in reintroduce,
+                replace=bound.attribute.path in replaced,
             )
         )
 
@@ -60,9 +63,23 @@ class GlueChildBinder:
         *,
         live_address: str | None,
         reintroduce: bool,
+        replace: bool = False,
     ) -> tuple[BoundGlueChild, ...]:
         attribute = bound.attribute
-        if live_address is not None and not attribute.is_nullable and not reintroduce:
+        has_key = attribute.child_key is not None
+        key_value = attribute.resolve_child_key(self.owner) if has_key else None
+        key_matches = (
+            address.matches_child_key(live_address, self.owner.address, attribute.path, key_value)
+            if has_key
+            else True
+        )
+        if (
+            not replace
+            and live_address is not None
+            and key_matches
+            and not attribute.is_nullable
+            and not reintroduce
+        ):
             return (
                 BoundGlueChild(
                     path=attribute.path,
@@ -74,26 +91,58 @@ class GlueChildBinder:
         if glue_object is None:
             return ()
 
-        resolved_address = address.child(
-            owner_address=self.owner.address,
-            path=attribute.path,
-        )
-        if live_address == resolved_address and not reintroduce:
+        if replace:
+            resolved_address = (
+                address.replaced_child(
+                    owner_address=self.owner.address,
+                    path=attribute.path,
+                    key=key_value,
+                )
+                if has_key
+                else address.replaced_child(
+                    owner_address=self.owner.address,
+                    path=attribute.path,
+                )
+            )
+            return self._introduce_child(attribute.path, resolved_address, glue_object)
+
+        if live_address is not None and key_matches and not reintroduce:
             return (
                 BoundGlueChild(
                     path=attribute.path,
-                    address=resolved_address,
+                    address=live_address,
                 ),
             )
 
+        if reintroduce and live_address and key_matches:
+            resolved_address = live_address
+        elif has_key:
+            resolved_address = address.keyed_child(
+                owner_address=self.owner.address,
+                path=attribute.path,
+                key=key_value,
+            )
+        else:
+            resolved_address = address.child(
+                owner_address=self.owner.address,
+                path=attribute.path,
+            )
+        return self._introduce_child(attribute.path, resolved_address, glue_object)
+
+    def _introduce_child(
+        self,
+        path: str,
+        resolved_address: str,
+        glue_object: BaseGlue,
+    ) -> tuple[BoundGlueChild, ...]:
         try:
             glue_object.introduce(self.owner.request)
         except GlueAuthorizationError:
             return ()
         return (
             BoundGlueChild(
-                path=attribute.path,
-                address=live_address if reintroduce and live_address else resolved_address,
+                path=path,
+                address=resolved_address,
                 glue_object=glue_object,
             ),
         )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 from html.parser import HTMLParser
 from typing import Any
@@ -76,16 +77,24 @@ class _RootScanner(HTMLParser):
             )
 
 
+def html_digest(raw_html: str) -> str:
+    """Return a short SHA-256 digest of rendered component HTML."""
+    return hashlib.sha256(raw_html.encode('utf-8')).hexdigest()[:16]
+
+
 def inject_component_root(
     html: str,
     address: str,
     template_name: str,
     entries: list[dict[str, Any]],
+    *,
+    html_hash: str | None = None,
 ) -> str:
     """Mark the component's single root with its address and the flat
     addressed entries of its subtree, root first, so a stamp rendered after
     ``{% django_glue_init %}`` still introduces its children (state-model.md
     §10 "Page load")."""
+    digest = html_digest(html) if html_hash is None else html_hash
     scanner = _RootScanner(template_name)
     scanner.feed(html)
     scanner.close()
@@ -103,5 +112,9 @@ def inject_component_root(
     raw = scanner.raw_start
     insert_at = start + len(raw) - (2 if raw.endswith('/>') else 1)
     encoded_entries = escape(json.dumps(entries, cls=GlueResponseJSONEncoder))
-    attributes = f' data-glue-address="{escape(address)}" data-glue-objects="{encoded_entries}"'
+    attributes = (
+        f' data-glue-address="{escape(address)}"'
+        f' data-glue-objects="{encoded_entries}"'
+        f' data-glue-html-hash="{escape(digest)}"'
+    )
     return f'{html[:insert_at]}{attributes}{html[insert_at:]}'

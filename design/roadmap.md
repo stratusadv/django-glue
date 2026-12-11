@@ -57,20 +57,32 @@ Sequencing consequences:
 Phase 1 is independently valuable as a security correction, but runtime work
 starts only with explicit implementation authorization.
 
-## Deferred client-runtime work
+## Deferred client-runtime work (Delivered in v1.7.0)
 
-- **Transport-state bindings.** Glue's client owns loading, pending-call, and
-  transport-error status. The exact read-only Alpine interface, trigger versus
-  address granularity, delay behavior, and accessibility conventions are
-  deferred; these values never enter the policy token.
-- **Client-state conveniences.** Application UI state uses ordinary Alpine
-  `x-data` in the initial design. A component-level declaration or entanglement
-  feature is not planned unless concrete usage demonstrates that Alpine alone
-  is inadequate; any future convenience must remain client-only by default.
-- **Interval polling.** Periodic refresh uses the ordinary addressed
-  request/response and reconciliation contract. Scheduling syntax, visibility
-  pausing, disposal, backoff, jitter, and treatment of pending editable updates
-  belong to a later client-runtime design.
+- **Transport-state bindings & structured errors (v1.7.0).** Proxies expose
+  reactive `$loading` and `$calling.<attr>`, and `GlueClient` exposes `Glue.$loading`,
+  structured `GlueTransportError` / `GlueNetworkError` / `GlueTimeoutError` /
+  `isGlueTransportError`, reactive `Glue.$online` / `Glue.$offline` and
+  `Glue.http` reachability (`status`, `online`, `offline`, `lastError`,
+  `ping()` via `HEAD /__dg__/callable_attribute/`, `onStatusChange()`), and
+  Ky-style `Glue.config.http` (`pingTarget`, `autoPing`, `pingIntervalSeconds`,
+  `maxPingIntervalSeconds`, `beforeRequest`, `afterResponse`, `onRequestError` with
+  `retry()`, `maxRetries`). These remain strictly client-side and never enter
+  the policy token.
+- **Interval polling & conditional re-render (v1.7.0).** `proxy.$poll(intervalMs, options)`
+  and the `x-glue-poll` Alpine directive poll safely without overlapping,
+  pausing when hidden/offline and honoring `silent: true` by default; `html_hash`
+  comparison omits unchanged component HTML and `Component.request_rerender()`
+  forces re-rendering from `skip_rerender=True` callables.
+- **Public batching & messaging/downloads integration (v1.7.0).**
+  `Glue.batch(cb)` and `Glue.refreshAll(proxies, options)` bundle calls across
+  independent addresses; `Glue.onMessage` / `Glue.onError` support multiple
+  subscribers while keeping proxy-level interception; `django.contrib.messages`
+  auto-drains per entry alongside `Glue.messages.*`; `UploadedFile` callable
+  arguments travel under `call_kwargs.*`; `Glue.DownloadResponse` and
+  `Glue.http.download` / `Glue.http.getBlob` handle authenticated binary downloads;
+  `BaseGlue.replace_child(path)` and declarative `@Glue.child(key=...)` swap
+  dynamic child slots with reactive UI rebinding.
 - **Optimized collection moves.** The canonical ordered-key representation is
   settled. A compact move operation may be added later without changing it.
 

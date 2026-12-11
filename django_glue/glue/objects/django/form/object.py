@@ -1,12 +1,13 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Annotated, Any, Mapping, Sequence
 
 from django import forms
 from django.core.exceptions import ImproperlyConfigured
 from django.db.models import QuerySet
 from django.forms.models import model_to_dict
 from django.utils.datastructures import MultiValueDict
+from pydantic import Field, Strict
 
 from django_glue.access import GlueAccess
 from django_glue.glue.attributes import GlueAttributeDeclaration
@@ -453,6 +454,7 @@ class FormGlue(BaseGlue):
         self,
         field_name: str | None = None,
         search: str = '',
+        offset: Annotated[int, Strict(), Field(ge=0)] = 0,
     ) -> RelatedModelChoicesResult:
         if not field_name or field_name not in self.form.fields:
             return GlueRelatedModelChoices.empty()
@@ -467,6 +469,7 @@ class FormGlue(BaseGlue):
             value_field_name=getattr(field, 'to_field_name', None),
         ).load(
             search=search,
+            offset=offset,
             request=self.request,
         )
 

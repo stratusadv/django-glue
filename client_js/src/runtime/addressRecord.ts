@@ -69,6 +69,8 @@ class GlueAddressRecord {
     disposed: boolean
     boundChildren: Record<string, string>
     displacedChildren: string[] | null
+    reactiveChildren: Record<string, string>
+    lastHtmlHash: string | null
     proxy: GlueRecordProxy | null
     _queue: Promise<unknown>
     // Calls queued or running on this record.
@@ -76,6 +78,7 @@ class GlueAddressRecord {
     inFlightController: AbortController | null
     _suppressMutations: boolean
     reactiveValues: GlueValues
+    loadingState: {active: number, attributes: Record<string, number>}
     // Calls answered before they are made (ADR 043), by attribute. An answer
     // holds only until the record next changes.
     answers: Map<string, GlueAddressedEntry>
@@ -103,6 +106,8 @@ class GlueAddressRecord {
         this.disposed = false
         this.boundChildren = {}
         this.displacedChildren = null
+        this.reactiveChildren = reactive({...this.policy.children})
+        this.lastHtmlHash = null
         this.proxy = null
         this._queue = Promise.resolve()
         this.queued = 0
@@ -110,7 +115,37 @@ class GlueAddressRecord {
         this._suppressMutations = false
         this.reactiveValues = reactive({})
         this._replaceReactive(this.canonical)
+        this.loadingState = reactive({active: 0, attributes: {}})
         this.answers = new Map(Object.entries(answers))
+    }
+
+    get isLoading(): boolean {
+        return this.loadingState.active > 0
+    }
+
+    isCalling(attribute?: string | null): boolean {
+        if (attribute === undefined) return this.isLoading
+        const key = attribute === null ? '$refresh' : attribute
+        return (this.loadingState.attributes[key] || 0) > 0
+    }
+
+    beginCall(attribute: string | null, silent = false): void {
+        if (silent) return
+        const key = attribute === null ? '$refresh' : attribute
+        this.loadingState.active += 1
+        this.loadingState.attributes[key] = (this.loadingState.attributes[key] || 0) + 1
+    }
+
+    endCall(attribute: string | null, silent = false): void {
+        if (silent) return
+        const key = attribute === null ? '$refresh' : attribute
+        this.loadingState.active = Math.max(0, this.loadingState.active - 1)
+        const nextCount = (this.loadingState.attributes[key] || 0) - 1
+        if (nextCount > 0) {
+            this.loadingState.attributes[key] = nextCount
+        } else {
+            delete this.loadingState.attributes[key]
+        }
     }
 
     // The answer to a call made now without arguments, at most once.
@@ -127,6 +162,10 @@ class GlueAddressRecord {
         this._queue = Promise.resolve()
         this.inFlightController?.abort()
         this.inFlightController = null
+        this.loadingState.active = 0
+        Object.keys(this.loadingState.attributes).forEach(key => {
+            delete this.loadingState.attributes[key]
+        })
     }
 
     attachProxy(proxy: GlueRecordProxy): void {
@@ -224,6 +263,20 @@ class GlueAddressRecord {
         this.policyToken = policyToken
         this.policy = policy
         this.stale = false
+        this._syncReactiveChildren(policy.children || {})
+    }
+
+    _syncReactiveChildren(children: Record<string, string>): void {
+        Object.keys(this.reactiveChildren).forEach(path => {
+            if (!Object.prototype.hasOwnProperty.call(children, path)) {
+                delete this.reactiveChildren[path]
+            }
+        })
+        Object.entries(children).forEach(([path, address]) => {
+            if (this.reactiveChildren[path] !== address) {
+                this.reactiveChildren[path] = address
+            }
+        })
     }
 
     _applyAuthoritative(expected: GlueValues, authoritative: GlueValues, requestCapture: GlueRequestCapture | null): void {

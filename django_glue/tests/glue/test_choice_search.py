@@ -204,3 +204,124 @@ def test_searchable_choices_rejects_distinct_on_fields() -> None:
             Gorilla.objects.distinct('name'),
             search_fields=('name',),
         )
+
+
+def test_searchable_choices_paginate_partial_and_exact_multiple_pages() -> None:
+    request = RequestFactory().get('/page/')
+
+    for index in range(5):
+        Gorilla.objects.create(name=f'Gorilla {index}')
+
+    partial_queryset = Glue.choices(
+        Gorilla.objects.order_by('pk'),
+        search_fields=('name',),
+        search_limit=2,
+    )
+    choices_helper = GlueRelatedModelChoices(partial_queryset)
+
+    page1 = choices_helper.load(request=request, offset=0)
+    page2 = choices_helper.load(request=request, offset=2)
+    page3 = choices_helper.load(request=request, offset=4)
+
+    assert [item['label'] for item in page1['results']] == ['Gorilla 0', 'Gorilla 1']
+    assert page1['has_more'] is True
+    assert [item['label'] for item in page2['results']] == ['Gorilla 2', 'Gorilla 3']
+    assert page2['has_more'] is True
+    assert [item['label'] for item in page3['results']] == ['Gorilla 4']
+    assert page3['has_more'] is False
+
+    # Add one more item so total (6) is an exact multiple of search_limit (2)
+    Gorilla.objects.create(name='Gorilla 5')
+    exact_page3 = choices_helper.load(request=request, offset=4)
+    assert [item['label'] for item in exact_page3['results']] == ['Gorilla 4', 'Gorilla 5']
+    assert exact_page3['has_more'] is False
+
+
+def test_searchable_pagination_breaks_ordering_ties_deterministically_by_pk() -> None:
+    request = RequestFactory().get('/page/')
+    created = [Gorilla.objects.create(name='SameName') for _ in range(5)]
+
+    queryset = Glue.choices(
+        Gorilla.objects.order_by('name'),
+        search_fields=('name',),
+        search_limit=2,
+    )
+    choices_helper = GlueRelatedModelChoices(queryset)
+
+    seen_pks = []
+    offset = 0
+    while True:
+        page = choices_helper.load(search='samename', offset=offset, request=request)
+        seen_pks.extend(item['value'] for item in page['results'])
+        if not page['has_more']:
+            break
+        offset += len(page['results'])
+
+    assert seen_pks == [gorilla.pk for gorilla in created]
+
+
+def test_searchable_choices_paginate_multi_word_relevance_results() -> None:
+    request = RequestFactory().get('/page/')
+    Gorilla.objects.create(name='Acme Portal', description='Top')
+    Gorilla.objects.create(name='Acme Alpha', description='Portal')
+    Gorilla.objects.create(name='Beta', description='Acme Portal')
+    Gorilla.objects.create(name='Portal Only', description='Else')
+    Gorilla.objects.create(name='Unrelated', description='None')
+
+    queryset = Glue.choices(
+        Gorilla.objects.order_by('name'),
+        search_fields=('name', 'description'),
+        search_limit=2,
+    )
+    choices_helper = GlueRelatedModelChoices(queryset)
+
+    page1 = choices_helper.load(search='acme portal', offset=0, request=request)
+    page2 = choices_helper.load(search='acme portal', offset=2, request=request)
+
+    assert len(page1['results']) == 2
+    assert page1['has_more'] is True
+    assert len(page2['results']) == 2
+    assert page2['has_more'] is False
+    assert page1['results'][0]['label'] == 'Acme Portal'
+
+
+def test_searchable_choices_enforce_max_choice_offset(monkeypatch: pytest.MonkeyPatch) -> None:
+    import django_glue.glue.options.django.choices as choices_module  # noqa: PLC0415
+
+    monkeypatch.setattr(choices_module, 'MAX_CHOICE_OFFSET', 4)
+    request = RequestFactory().get('/page/')
+    for index in range(6):
+        Gorilla.objects.create(name=f'Gorilla {index}')
+
+    queryset = Glue.choices(
+        Gorilla.objects.order_by('pk'),
+        search_fields=('name',),
+        search_limit=2,
+    )
+    choices_helper = GlueRelatedModelChoices(queryset)
+
+    page1 = choices_helper.load(offset=0, request=request)
+    assert len(page1['results']) == 2
+    assert page1['has_more'] is True
+
+    page2 = choices_helper.load(offset=2, request=request)
+    assert len(page2['results']) == 2
+    assert page2['has_more'] is False
+
+    beyond_cap = choices_helper.load(offset=4, request=request)
+    assert beyond_cap == {'results': [], 'has_more': False}
+
+
+def test_load_rejects_negative_and_boolean_offset_and_handles_unsearchable_offset() -> None:
+    request = RequestFactory().get('/page/')
+    Gorilla.objects.create(name='One')
+    Gorilla.objects.create(name='Two')
+
+    unsearchable = GlueRelatedModelChoices(Gorilla.objects.order_by('pk'))
+    assert len(unsearchable.load(offset=0, request=request)['results']) == 2
+    assert unsearchable.load(offset=0, request=request)['has_more'] is False
+    assert unsearchable.load(offset=2, request=request) == {'results': [], 'has_more': False}
+
+    for bad_offset in (-1, True, False):
+        with pytest.raises(ValueError, match='non-negative integer'):
+            unsearchable.load(offset=bad_offset, request=request)

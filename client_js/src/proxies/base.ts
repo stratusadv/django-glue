@@ -20,11 +20,35 @@ import type {
     GlueObjectEntry,
     GlueResponseEntry,
 } from "../wire"
+import {createPoller} from "../polling"
+import type {GluePollOptions} from "../polling"
+import GlueSubscriberSet from "../subscribers"
+
+interface GlueRefreshOptions {
+    includeChanges?: boolean
+    /** @deprecated Use `includeChanges` instead. */
+    submit?: boolean
+    silent?: boolean
+}
+
+function resolveIncludeChanges(
+    options: {includeChanges?: boolean, submit?: boolean} = {},
+    defaultValue: boolean,
+): boolean {
+    if (options.submit !== undefined && typeof console !== 'undefined' && typeof console.warn === 'function') {
+        console.warn('[django-glue] The "submit" option is deprecated; use "includeChanges" instead.')
+    }
+    return options.includeChanges ?? options.submit ?? defaultValue
+}
 
 interface GlueCallOptions {
+    includeChanges?: boolean
+    /** @deprecated Use `includeChanges` instead. */
     submit?: boolean
+    silent?: boolean
     companions?: GlueAddressRecord[]
     batch?: GlueRequestBatch | null
+    onBatchSettled?: () => void
     // The response another call's request already brought for this one.
     answered?: GlueReceiverAnswer | null
 }
@@ -48,7 +72,7 @@ interface GlueReceiverAnswer {
 
 // What a proxy adds to its request entries beyond address, token, updates
 // and call.
-type GlueRequestFields = Pick<GlueAttributeRequest, 'mounted' | 'childSubmissions'>
+type GlueRequestFields = Pick<GlueAttributeRequest, 'mounted' | 'childSubmissions' | 'htmlHash'>
 
 // What one attempt at a call produced. A discarded attempt is one whose
 // address was disposed or reintroduced while the request was in flight.
@@ -91,13 +115,107 @@ function isEventReceiver(proxy: unknown): proxy is GlueEventReceiver {
 
 type GlueMessageHandler = (context: {messages: GlueMessage[], proxy: BaseGlueProxy}) => void
 
-type GlueErrorHandler = (context: {
+interface GlueErrorContext {
     error: unknown
     proxy: BaseGlueProxy
     attribute?: string | null
     attributeRequest?: {attribute: string | null, kwargs: Record<string, unknown>}
     event?: GlueEvent
-}) => void
+}
+
+type GlueErrorHandler = (context: GlueErrorContext) => void
+
+interface GlueCallingState {
+    readonly $refresh: boolean
+    readonly [attribute: string]: boolean | GlueCallingState
+}
+
+function collectCallingSegments(record: GlueAddressRecord, prefix: string): string[] {
+    const keys = new Set<string>()
+    if (!prefix) keys.add('$refresh')
+    const dotPrefix = prefix ? `${prefix}.` : ''
+    for (const path of Object.keys(record.staticData?.callables || {})) {
+        if (dotPrefix && !path.startsWith(dotPrefix)) continue
+        const rest = dotPrefix ? path.slice(dotPrefix.length) : path
+        if (rest) keys.add(rest.split('.')[0])
+    }
+    for (const path of Object.keys(record.loadingState.attributes || {})) {
+        if ((record.loadingState.attributes[path] || 0) <= 0) continue
+        if (dotPrefix && !path.startsWith(dotPrefix)) continue
+        const rest = dotPrefix ? path.slice(dotPrefix.length) : path
+        if (rest) keys.add(rest.split('.')[0])
+    }
+    return [...keys]
+}
+
+function createCallingProxy(
+    record: GlueAddressRecord,
+    prefix = '',
+    cache = new Map<string, GlueCallingState>(),
+): GlueCallingState {
+    const target = Object.defineProperty({}, '__v_skip', {
+        value: true,
+        enumerable: false,
+        configurable: true,
+    })
+
+    const resolveMember = (prop: string): boolean | GlueCallingState => {
+        const callables = record.staticData?.callables || {}
+        const fullPath = prefix ? `${prefix}.${prop}` : prop
+        const childPrefix = `${fullPath}.`
+        const hasNestedCallable = Object.keys(callables).some(path => path.startsWith(childPrefix))
+            || Object.keys(record.loadingState.attributes || {}).some(
+                path => path.startsWith(childPrefix) && (record.loadingState.attributes[path] || 0) > 0,
+            )
+        if (hasNestedCallable) {
+            let nested = cache.get(fullPath)
+            if (!nested) {
+                nested = createCallingProxy(record, fullPath, cache)
+                cache.set(fullPath, nested)
+            }
+            return nested
+        }
+        return record.isCalling(fullPath)
+    }
+
+    return new Proxy(target, {
+        get(innerTarget, prop, receiver) {
+            if (typeof prop !== 'string' || prop.startsWith('__v_')) {
+                return Reflect.get(innerTarget, prop, receiver)
+            }
+            const callables = record.staticData?.callables || {}
+            const fullPath = prefix ? `${prefix}.${prop}` : prop
+            const hasCallable = Object.prototype.hasOwnProperty.call(callables, fullPath)
+            if (prop === 'then' && !hasCallable) {
+                return undefined
+            }
+            if (prop in Object.prototype && !hasCallable) {
+                return Reflect.get(innerTarget, prop, receiver)
+            }
+            return resolveMember(prop)
+        },
+        has(_innerTarget, prop) {
+            if (typeof prop !== 'string') return false
+            return collectCallingSegments(record, prefix).includes(prop)
+        },
+        ownKeys() {
+            return collectCallingSegments(record, prefix)
+        },
+        getOwnPropertyDescriptor(innerTarget, prop) {
+            if (typeof prop !== 'string' || prop.startsWith('__v_')) {
+                return Reflect.getOwnPropertyDescriptor(innerTarget, prop)
+            }
+            if (!collectCallingSegments(record, prefix).includes(prop)) {
+                return undefined
+            }
+            return {
+                enumerable: true,
+                configurable: true,
+                value: resolveMember(prop),
+            }
+        },
+    }) as GlueCallingState
+}
 
 class BaseGlueProxy implements GlueRecordProxy {
     declare _http: GlueHttp
@@ -105,9 +223,11 @@ class BaseGlueProxy implements GlueRecordProxy {
     declare _registry: GlueAddressRegistry
     declare _client: GlueClient
     declare _owner: GlueRecordProxy | null
+    declare _calling: GlueCallingState
+    declare _pollers: Set<() => void>
+    declare _messageHandlers: GlueSubscriberSet<{messages: GlueMessage[], proxy: BaseGlueProxy}>
+    declare _errorHandlers: GlueSubscriberSet<GlueErrorContext>
     _eventListeners: Map<string, Set<GlueEventListener>>
-    _onMessage: GlueMessageHandler | null
-    _onError: GlueErrorHandler | null
     // While a response is applied, its receivers' answers by address (ADR 044).
     _receiverAnswers: Map<string, GlueReceiverAnswer> | null
 
@@ -117,10 +237,20 @@ class BaseGlueProxy implements GlueRecordProxy {
             _record: {value: record, enumerable: false, configurable: true},
             _registry: {value: registry, enumerable: false, configurable: true},
             _client: {value: client, enumerable: false, configurable: true},
+            _calling: {value: createCallingProxy(record), enumerable: false, configurable: true},
+            _pollers: {value: new Set<() => void>(), enumerable: false, configurable: true},
+            _messageHandlers: {
+                value: new GlueSubscriberSet<{messages: GlueMessage[], proxy: BaseGlueProxy}>('onMessage'),
+                enumerable: false,
+                configurable: true,
+            },
+            _errorHandlers: {
+                value: new GlueSubscriberSet<GlueErrorContext>('onError'),
+                enumerable: false,
+                configurable: true,
+            },
         })
         this._eventListeners = new Map()
-        this._onMessage = null
-        this._onError = null
         this._receiverAnswers = null
 
         Object.defineProperty(this, '_owner', {
@@ -141,6 +271,18 @@ class BaseGlueProxy implements GlueRecordProxy {
 
     get $owner(): GlueRecordProxy | null {
         return this._owner
+    }
+
+    get $loading(): boolean {
+        return this._record.isLoading
+    }
+
+    get $calling(): GlueCallingState {
+        return this._calling
+    }
+
+    $poll(intervalMs: number, options: GluePollOptions = {}): () => void {
+        return createPoller(this, intervalMs, options)
     }
 
     _requireDeclaredEvent(name: string): void {
@@ -167,26 +309,62 @@ class BaseGlueProxy implements GlueRecordProxy {
     }
 
     _onDispose(): void {
+        const valueAttributes = (
+            this as BaseGlueProxy & {_valueAttributes?: Record<string, {_dispose?: () => void}>}
+        )._valueAttributes
+        if (valueAttributes) {
+            Object.values(valueAttributes).forEach(attribute => attribute?._dispose?.())
+        }
         this._eventListeners.clear()
+        this._messageHandlers.clear()
+        this._errorHandlers.clear()
+        ;[...this._pollers].forEach(stop => stop())
+        this._pollers.clear()
     }
 
-    async $refresh({submit = false}: {submit?: boolean} = {}): Promise<this> {
-        await this._callAttribute(null, {}, {submit})
+    async $refresh(options: GlueRefreshOptions = {}): Promise<this> {
+        const includeChanges = resolveIncludeChanges(options, false)
+        await this._callAttribute(null, {}, {includeChanges, silent: options.silent})
         return this
     }
 
     async _callAttribute(attribute: string | null, kwargs: Record<string, unknown> = {}, options: GlueCallOptions = {}): Promise<unknown> {
         const attributeRequest = {attribute, kwargs}
+        const silent = options.silent ?? ((this._client?._silentDepth || 0) > 0)
+
+        let batch = options.batch ?? null
+        let releaseReservation: (() => void) | undefined
+        if (!batch && !options.answered && this._client?._activeBatch?.isOpen && this._record.queued === 0) {
+            const activeBatch = this._client._activeBatch.reserve()
+            batch = activeBatch
+            let settled = false
+            releaseReservation = () => {
+                if (settled) return
+                settled = true
+                activeBatch.settleReservation()
+            }
+        }
+
+        this._record.beginCall(attribute, silent)
+        this._client?._beginCall(silent)
 
         return this._record.enqueue(async () => {
             try {
-                const {result, discarded} = await this._attempt(attribute, kwargs, options)
+                const {result, discarded} = await this._attempt(attribute, kwargs, {
+                    ...options,
+                    silent,
+                    batch,
+                    onBatchSettled: releaseReservation,
+                })
                 if (discarded) return undefined
                 return result
             } catch (error) {
-                const errorHandler = this._onError || globalThis.Glue?._onError
-                errorHandler?.({error, attribute, attributeRequest, proxy: this})
+                this._dispatchError({error, attribute, attributeRequest, proxy: this})
                 throw error
+            } finally {
+                releaseReservation?.()
+                this._record.endCall(attribute, silent)
+                this._client?._endCall(silent)
             }
         })
     }
@@ -226,17 +404,19 @@ class BaseGlueProxy implements GlueRecordProxy {
                 error.owner = this._ownerReference()
                 throw error
             }
-            return await this._singleCall(attribute, kwargs, options)
+            return await this._singleCall(attribute, kwargs, {...options, batch: null, onBatchSettled: undefined})
         }
     }
 
     async _singleCall(
         attribute: string | null,
         kwargs: Record<string, unknown>,
-        {submit = true, companions = [], batch = null, answered = null}: GlueCallOptions = {},
+        options: GlueCallOptions = {},
     ): Promise<GlueCallOutcome> {
+        const {companions = [], batch = null, onBatchSettled, answered = null} = options
+        const includeChanges = resolveIncludeChanges(options, true)
         const requestCapture = answered?.capture ?? this._record.captureRequest()
-        if (!submit && !answered) requestCapture.updates = {}
+        if (!includeChanges && !answered) requestCapture.updates = {}
         const companionCaptures = companions.map(record => {
             const capture = record.captureRequest()
             capture.updates = {}
@@ -259,8 +439,10 @@ class BaseGlueProxy implements GlueRecordProxy {
             : this._eventReceivers(companions)
         let data: GlueAttributeCallResponse | null
         if (answered) {
+            onBatchSettled?.()
             data = answered.data
         } else if (answer) {
+            onBatchSettled?.()
             data = {objects: [answer]}
         } else {
             const controller = companions.length ? null : new AbortController()
@@ -275,6 +457,7 @@ class BaseGlueProxy implements GlueRecordProxy {
                     companions,
                     signal: controller?.signal ?? null,
                     batch,
+                    onBatchSettled,
                     receivers: receivers.map(receiver => receiver.request),
                     ...this._requestFields(attribute),
                 })
@@ -336,6 +519,10 @@ class BaseGlueProxy implements GlueRecordProxy {
             this._client.loadObjects(introduced)
         } else {
             introduced.forEach(entry => this._registry.introduce(entry))
+            introduced.forEach(entry => {
+                const record = this._registry.getRecord(entry.address)
+                if (record) this._registry.refresh(record)
+            })
         }
         companionCaptures.forEach(({record, capture}) => {
             const entry = objects.find(candidate => candidate?.address === record.address)
@@ -481,6 +668,7 @@ class BaseGlueProxy implements GlueRecordProxy {
         this._record.stale = true
         try {
             const ownerCapture = ownerRecord.captureRequest()
+            ownerCapture.updates = {}
             const response = await this._http.sendAttributeRequest({
                 address: owner.address,
                 policyToken: ownerRecord.policyToken,
@@ -526,14 +714,33 @@ class BaseGlueProxy implements GlueRecordProxy {
         this._registry?.refresh(this._record)
     }
 
-    onMessage(callback: GlueMessageHandler | null): this {
-        this._onMessage = callback
-        return this
+    onMessage(callback: GlueMessageHandler | null): () => boolean {
+        return this._messageHandlers.subscribe(callback)
     }
 
-    onError(callback: GlueErrorHandler | null): this {
-        this._onError = callback
-        return this
+    onError(callback: GlueErrorHandler | null): () => boolean {
+        return this._errorHandlers.subscribe(callback)
+    }
+
+    _dispatchMessages(messages: GlueMessage[]): void {
+        if (this._messageHandlers.emit({messages, proxy: this})) {
+            return
+        }
+        if (this._client?._emitMessages) {
+            this._client._emitMessages({messages, proxy: this})
+        } else {
+            globalThis.Glue?._emitMessages?.({messages, proxy: this})
+        }
+    }
+
+    _dispatchError(context: GlueErrorContext): boolean {
+        if (this._errorHandlers.emit(context)) {
+            return true
+        }
+        if (this._client?._emitError) {
+            return this._client._emitError(context)
+        }
+        return globalThis.Glue?._emitError?.(context) ?? false
     }
 
     _processEffects(entry: Partial<Pick<GlueAddressedEntry, 'effects'>> = {}): void {
@@ -543,14 +750,28 @@ class BaseGlueProxy implements GlueRecordProxy {
         if (dispose?.length) {
             dispose.forEach(address => this._registry.dispose(address))
         }
+        const download = effects.download
+        if (download && typeof window !== 'undefined') {
+            if (download.url) {
+                void this._http.download(download.url, {filename: download.filename}).catch(error => {
+                    this._dispatchError({error, proxy: this})
+                })
+            } else if (typeof download.content_base64 === 'string') {
+                try {
+                    const blob = this._http.base64ToBlob(download.content_base64, download.content_type)
+                    this._http.triggerBlobDownload(blob, download.filename || 'download')
+                } catch (error) {
+                    this._dispatchError({error, proxy: this})
+                }
+            }
+        }
         const redirect = effects.redirect
         if (redirect?.url && typeof window !== 'undefined') {
             window.location.assign(redirect.url)
         }
         const messages = effects.messages
         if (messages?.length && typeof window !== 'undefined') {
-            const handler = this._onMessage || window.Glue?._onMessage
-            handler?.({messages, proxy: this})
+            this._dispatchMessages(messages)
         }
         effects.events?.forEach(({name, detail}) => this._raiseEvent(name, detail))
     }
@@ -567,9 +788,9 @@ class BaseGlueProxy implements GlueRecordProxy {
     _deliverEvent(event: GlueEvent): void {
         const delivered = {...event, currentTarget: this}
         const reportError = (error: unknown) => {
-            const handler = this._onError || this._client?._onError
-            if (handler) handler({error, event: delivered, proxy: this})
-            else console.error(error)
+            if (!this._dispatchError({error, event: delivered, proxy: this})) {
+                console.error(error)
+            }
         }
         this._eventListeners.get(event.type)?.forEach(listener => {
             try {
@@ -602,13 +823,17 @@ class BaseGlueProxy implements GlueRecordProxy {
 }
 
 export type {
+    GlueCallingState,
     GlueCallOptions,
     GlueCallOutcome,
+    GlueErrorContext,
     GlueErrorHandler,
     GlueEvent,
     GlueEventListener,
     GlueMessageHandler,
     GlueReceivedEvent,
+    GlueRefreshOptions,
     GlueRequestFields,
 }
+export {resolveIncludeChanges}
 export default BaseGlueProxy
